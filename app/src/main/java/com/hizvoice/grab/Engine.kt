@@ -432,7 +432,7 @@ object GrabEngine {
         }
     }
 
-    fun setWifiOnly(v: Boolean) { wifiOnly = v; persist() }
+    fun updateWifiOnly(v: Boolean) { wifiOnly = v; persist() }
 
     private fun startService() {
         runCatching {

@@ -151,7 +151,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
         header.addView(pill(if (GrabEngine.wifiOnly) "Wi-Fi only: On" else "Wi-Fi only: Off", false) {
-            GrabEngine.setWifiOnly(!GrabEngine.wifiOnly)
+            GrabEngine.updateWifiOnly(!GrabEngine.wifiOnly)
             toast(if (GrabEngine.wifiOnly) "Downloads wait for Wi-Fi" else "Downloads use any connection")
             buildUi(); render()
         })
