@@ -46,11 +46,11 @@ jobs:
       - name: Package + checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/Grab-V1.apk
-          cd dist && sha256sum Grab-V1.apk | tee Grab-V1.apk.sha256 && ls -la
+          cp app/build/outputs/apk/release/app-release.apk dist/Grab-V1.1.apk
+          cd dist && sha256sum Grab-V1.1.apk | tee Grab-V1.1.apk.sha256 && ls -la
       - uses: actions/upload-artifact@v4
         with:
-          name: Grab-V1
+          name: Grab-V1.1
           path: dist/
       - name: Publish release
         if: ${{ github.event.inputs.publish_tag != '' }}
@@ -58,7 +58,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ github.event.inputs.publish_tag }}"
-          gh release create "$TAG" dist/Grab-V1.apk dist/Grab-V1.apk.sha256 \
+          gh release create "$TAG" dist/Grab-V1.1.apk dist/Grab-V1.1.apk.sha256 \
             --title "Grab $TAG" \
-            --notes "Grab V1 — small downloader: page-link extractor (no-watermark preferred), torrent/magnet, multi-thread resume/pause/queue, Download/Grab + Recent, Classic + Liquid Glass. Not phone-tested yet." \
-            || gh release upload "$TAG" dist/Grab-V1.apk dist/Grab-V1.apk.sha256 --clobber
+            --notes "Grab V1.1 — fix TikTok \u002F URL decode (host u002f DNS fail) in all extractors + status-bar inset. Not phone-tested yet. CI APK debug-signed until GRAB_KEYSTORE secrets added; install zip APK (Grab key)." \
+            || gh release upload "$TAG" dist/Grab-V1.1.apk dist/Grab-V1.1.apk.sha256 --clobber

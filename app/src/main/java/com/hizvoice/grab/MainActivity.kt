@@ -230,6 +230,19 @@ class MainActivity : Activity() {
         })
         root.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
 
+        // Status/navigation bar insets: header pills must not overlap
+        // the status bar (phone bug V1), thumb bar clears nav bar.
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            column.setPadding(0, insets.systemWindowInsetTop, 0, 0)
+            (bottom.layoutParams as FrameLayout.LayoutParams).bottomMargin =
+                insets.systemWindowInsetBottom
+            (circle.layoutParams as FrameLayout.LayoutParams).bottomMargin =
+                dp(92) + insets.systemWindowInsetBottom
+            bottom.requestLayout(); circle.requestLayout()
+            insets
+        }
+        root.requestApplyInsets()
+
         setContentView(root)
     }
 

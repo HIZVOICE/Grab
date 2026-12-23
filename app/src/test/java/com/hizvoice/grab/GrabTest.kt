@@ -58,6 +58,20 @@ class GrabTest {
             byteArrayOf(0, 0, 0, 24) + "ftypisom".toByteArray()))
     }
 
+    @Test fun tiktokUrlUnescape() {
+        // Phone bug V1: TikTok playAddr embeds \u002F, host became "u002f"
+        val raw = "https:\\u002F\\u002Fv16-webapp-prime.tiktok.com\\u002Fvideo\\u002Ftos\\u002Fabc.mp4?a=1\\u0026b=2"
+        val decoded = LinkExtractor.unescape(raw)
+        assertEquals(
+            "https://v16-webapp-prime.tiktok.com/video/tos/abc.mp4?a=1&b=2", decoded)
+        assertEquals("v16-webapp-prime.tiktok.com", java.net.URL(decoded).host)
+        // double-escaped + uppercase/lowercase mix + \/ form
+        assertEquals("https://x.com/a?b=1&c=2",
+            LinkExtractor.unescape("https:\\\\u002f\\\\u002Fx.com\\u002Fa?b=1\\u0026c=2"))
+        assertEquals("https://x.com/a",
+            LinkExtractor.unescape("https:\\/\\/x.com\\/a"))
+    }
+
     @Test fun pageLinkDetection() {
         assertTrue(LinkExtractor.isPageLink("https://www.tiktok.com/@x/video/123"))
         assertTrue(LinkExtractor.isPageLink("https://youtu.be/abc12345678"))
