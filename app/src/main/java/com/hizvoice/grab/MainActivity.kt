@@ -1,0 +1,544 @@
+package com.hizvoice.grab
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.MimeTypeMap
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import kotlin.concurrent.thread
+
+/**
+ * Grab UI — Hizvoice taste: own UI, word pills, thumb-zone bottom
+ * actions, destructive actions away from thumb path (in ⋯ sheet),
+ * no duplicates, no silent grey (every state says why in words),
+ * non-blocking progress circle bottom-corner, Classic + Liquid Glass.
+ */
+class MainActivity : Activity() {
+    private val ui = Handler(Looper.getMainLooper())
+    private lateinit var listBox: LinearLayout
+    private lateinit var linkField: EditText
+    private lateinit var statusLine: TextView
+    private lateinit var circle: ProgressCircle
+    private var glass = false
+
+    // palette
+    private val bg get() = if (glass) Color.parseColor("#10131F") else Color.parseColor("#0B0E14")
+    private val card get() = if (glass) Color.argb(46, 255, 255, 255) else Color.parseColor("#151A24")
+    private val cardStroke get() = if (glass) Color.argb(90, 255, 255, 255) else Color.parseColor("#232B3A")
+    private val textMain = Color.parseColor("#F2F5FA")
+    private val textDim = Color.parseColor("#9AA7BC")
+    private val accent = Color.parseColor("#2EE6A8")
+    private val accentText = Color.parseColor("#06281B")
+    private val danger = Color.parseColor("#FF7A7A")
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        GrabEngine.init(this)
+        glass = getSharedPreferences("grab", MODE_PRIVATE).getBoolean("glass", false)
+        buildUi()
+        GrabEngine.listener = { ui.post { render() } }
+        render()
+        requestPerms()
+        handleIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    override fun onDestroy() {
+        if (GrabEngine.listener != null) GrabEngine.listener = null
+        super.onDestroy()
+    }
+
+    private fun requestPerms() {
+        val want = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            want += Manifest.permission.POST_NOTIFICATIONS
+        if (Build.VERSION.SDK_INT <= 28 &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)
+            want += Manifest.permission.WRITE_EXTERNAL_STORAGE
+        if (want.isNotEmpty()) requestPermissions(want.toTypedArray(), 7)
+    }
+
+    // ---------- UI construction ----------
+    private fun pill(label: String, filled: Boolean, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label; textSize = 14f; gravity = Gravity.CENTER
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setTextColor(if (filled) accentText else textMain)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(999).toFloat()
+                setColor(if (filled) accent else card)
+                setStroke(dp(1), if (filled) accent else cardStroke)
+            }
+            isClickable = true; isFocusable = true
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
+        }
+
+    private fun cardBox(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        background = GradientDrawable().apply {
+            cornerRadius = dp(if (glass) 24 else 16).toFloat()
+            setColor(card); setStroke(dp(1), cardStroke)
+        }
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) }
+    }
+
+    private fun buildUi() {
+        val root = FrameLayout(this)
+        root.setBackgroundColor(bg)
+        if (glass) {
+            // aurora backdrop behind frosted cards
+            val aurora = View(this).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(Color.parseColor("#1B2A6B"), Color.parseColor("#0E4D3A"),
+                        Color.parseColor("#4A1458"), Color.parseColor("#10131F"))
+                )
+            }
+            root.addView(aurora, FrameLayout.LayoutParams(-1, -1))
+        }
+
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // Header: title + theme/wifi word pills (no duplicates elsewhere)
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(8), dp(6))
+        }
+        header.addView(TextView(this).apply {
+            text = "Grab"; textSize = 26f; setTextColor(textMain)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        })
+        header.addView(pill(if (GrabEngine.wifiOnly) "Wi-Fi only: On" else "Wi-Fi only: Off", false) {
+            GrabEngine.setWifiOnly(!GrabEngine.wifiOnly)
+            toast(if (GrabEngine.wifiOnly) "Downloads wait for Wi-Fi" else "Downloads use any connection")
+            buildUi(); render()
+        })
+        header.addView(pill(if (glass) "Liquid Glass" else "Classic", false) {
+            glass = !glass
+            getSharedPreferences("grab", MODE_PRIVATE).edit().putBoolean("glass", glass).apply()
+            buildUi(); render()
+        })
+        column.addView(header)
+
+        column.addView(TextView(this).apply {
+            text = "Paste or share any link — video, file, magnet, .torrent. Saves to Download/Grab."
+            textSize = 13f; setTextColor(textDim); setPadding(dp(16), 0, dp(16), dp(8))
+        })
+
+        // Link field
+        val fieldCard = cardBox().apply {
+            (layoutParams as LinearLayout.LayoutParams).apply { marginStart = dp(12); marginEnd = dp(12) }
+        }
+        linkField = EditText(this).apply {
+            hint = "https://… or magnet:?…"
+            setHintTextColor(textDim); setTextColor(textMain); textSize = 15f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            background = null; setPadding(0, dp(2), 0, dp(2))
+            maxLines = 2
+        }
+        fieldCard.addView(linkField)
+        column.addView(fieldCard)
+
+        statusLine = TextView(this).apply {
+            textSize = 13f; setTextColor(accent); setPadding(dp(16), 0, dp(16), dp(6))
+            visibility = View.GONE
+        }
+        column.addView(statusLine)
+
+        // Task list (active + history in one list, newest first)
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+            isFillViewport = true
+        }
+        listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(2), dp(12), dp(90))
+        }
+        scroll.addView(listBox)
+        column.addView(scroll)
+
+        root.addView(column, FrameLayout.LayoutParams(-1, -1))
+
+        // Non-blocking progress circle, bottom corner above thumb bar
+        circle = ProgressCircle(this, accent, cardStroke).apply {
+            visibility = View.GONE
+            setOnClickListener { toast(circleLabel()) }
+        }
+        root.addView(circle, FrameLayout.LayoutParams(dp(56), dp(56),
+            Gravity.BOTTOM or Gravity.END).apply { marginEnd = dp(14); bottomMargin = dp(92) })
+
+        // Thumb-zone bottom actions: Paste | Grab (big) | Torrent
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(14))
+            background = GradientDrawable().apply {
+                setColor(if (glass) Color.argb(70, 20, 24, 38) else Color.parseColor("#10141D"))
+                cornerRadii = floatArrayOf(dp(24).toFloat(), dp(24).toFloat(), dp(24).toFloat(),
+                    dp(24).toFloat(), 0f, 0f, 0f, 0f)
+                setStroke(dp(1), cardStroke)
+            }
+        }
+        bottom.addView(pill("Paste", false) { pasteAndGrab() })
+        bottom.addView(pill("Grab it", true) { grabFromField() }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) }
+            textSize = 17f; setPadding(dp(16), dp(14), dp(16), dp(14))
+        })
+        bottom.addView(pill("Torrent", false) { pickTorrent() }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+        })
+        root.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+
+        setContentView(root)
+    }
+
+    private fun circleLabel(): String {
+        val active = GrabEngine.tasks.filter { it.state == TaskState.RUNNING }
+        return if (active.isEmpty()) "No active download"
+        else active.joinToString("\n") { "${it.title}: ${(it.progress * 100).toInt()}%" }
+    }
+
+    // ---------- Rendering ----------
+    private fun render() {
+        if (!::listBox.isInitialized) return
+        listBox.removeAllViews()
+        val tasks = synchronized(GrabEngine.tasks) { GrabEngine.tasks.toList() }
+        if (tasks.isEmpty()) {
+            listBox.addView(TextView(this).apply {
+                text = "Nothing yet.\nShare a TikTok/YouTube video to Grab, paste a file link, or open a magnet — it downloads here and lands in Download/Grab (shows in Recent)."
+                textSize = 14f; setTextColor(textDim); setPadding(dp(6), dp(18), dp(6), dp(6))
+            })
+        }
+        for (t in tasks) listBox.addView(taskCard(t))
+        val running = tasks.filter { it.state == TaskState.RUNNING }
+        if (running.isEmpty()) circle.visibility = View.GONE
+        else {
+            circle.visibility = View.VISIBLE
+            circle.progress = running.map { it.progress }.average().toFloat()
+            circle.invalidate()
+        }
+    }
+
+    private fun taskCard(t: GrabTask): View {
+        val box = cardBox()
+        box.addView(TextView(this).apply {
+            text = t.title; textSize = 15f; setTextColor(textMain)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            maxLines = 2
+        })
+        val meta = StringBuilder()
+        meta.append(t.status)
+        if (t.total > 0) meta.append(" · ${fmtSize(t.downloaded)} / ${fmtSize(t.total)} · ${(t.progress * 100).toInt()}%")
+        else if (t.downloaded > 0) meta.append(" · ${fmtSize(t.downloaded)}")
+        if (t.state == TaskState.RUNNING && t.speedBps > 0) meta.append(" · ${fmtSize(t.speedBps)}/s")
+        if (t.state == TaskState.DONE && t.resultPath != null) meta.append("\n${t.resultPath}")
+        box.addView(TextView(this).apply {
+            text = meta.toString(); textSize = 12.5f; setTextColor(textDim)
+            setPadding(0, dp(3), 0, dp(6))
+        })
+        if (t.state == TaskState.RUNNING || t.state == TaskState.QUEUED || t.state == TaskState.PAUSED) {
+            box.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000; progress = (t.progress * 1000).toInt()
+                isIndeterminate = t.total == 0L && t.state == TaskState.RUNNING
+                progressTintList = android.content.res.ColorStateList.valueOf(accent)
+                progressBackgroundTintList = android.content.res.ColorStateList.valueOf(cardStroke)
+                layoutParams = LinearLayout.LayoutParams(-1, dp(6)).apply { bottomMargin = dp(8) }
+            })
+        }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        when (t.state) {
+            TaskState.RUNNING, TaskState.QUEUED ->
+                row.addView(pill("Pause", false) { GrabEngine.pause(t); render() })
+            TaskState.PAUSED, TaskState.FAILED ->
+                row.addView(pill("Resume", true) { GrabEngine.resume(t); render() })
+            TaskState.DONE -> {
+                row.addView(pill("Open", true) { openTask(t) })
+                row.addView(pill("SHA-256", false) { showSha(t) })
+            }
+            TaskState.CANCELLED ->
+                row.addView(pill("Retry", true) { GrabEngine.resume(t); render() })
+        }
+        // destructive / secondary away from thumb path, in ⋯ sheet
+        row.addView(pill("⋯", false) { taskMenu(t) })
+        box.addView(row)
+        return box
+    }
+
+    private fun taskMenu(t: GrabTask) {
+        val items = mutableListOf("Copy link")
+        if (t.state == TaskState.DONE) items += "Open in Files"
+        if (t.state == TaskState.RUNNING || t.state == TaskState.QUEUED || t.state == TaskState.PAUSED)
+            items += "Cancel download"
+        items += "Remove from list"
+        AlertDialog.Builder(this).setTitle(t.title)
+            .setItems(items.toTypedArray()) { _, which ->
+                when (items[which]) {
+                    "Copy link" -> {
+                        val cm = getSystemService(ClipboardManager::class.java)
+                        cm.setPrimaryClip(ClipData.newPlainText("link", t.url))
+                        toast("Link copied")
+                    }
+                    "Open in Files" -> openTask(t, inFiles = true)
+                    "Cancel download" -> confirm("Cancel this download?",
+                        "Progress is kept — Resume continues where it stopped.") {
+                        GrabEngine.cancel(t); render()
+                    }
+                    "Remove from list" -> confirm("Remove from list?",
+                        "The downloaded file in Download/Grab is not deleted.") {
+                        GrabEngine.remove(t); render()
+                    }
+                }
+            }.show()
+    }
+
+    private fun confirm(title: String, body: String, action: () -> Unit) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(body)
+            .setPositiveButton("Yes") { _, _ -> action() }
+            .setNegativeButton("Keep", null).show()
+    }
+
+    // ---------- Actions ----------
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+    private fun setStatus(msg: String?) {
+        ui.post {
+            statusLine.text = msg ?: ""
+            statusLine.visibility = if (msg.isNullOrBlank()) View.GONE else View.VISIBLE
+        }
+    }
+
+    private fun pasteAndGrab() {
+        val cm = getSystemService(ClipboardManager::class.java)
+        val text = cm.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+        if (text.isNullOrBlank()) { toast("Clipboard is empty — copy a link first"); return }
+        linkField.setText(text)
+        grab(text)
+    }
+
+    private fun grabFromField() {
+        val text = linkField.text.toString().trim()
+        if (text.isBlank()) { toast("Paste a link first, or tap Paste"); return }
+        grab(text)
+    }
+
+    private fun pickTorrent() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/x-bittorrent", "application/octet-stream"))
+            addCategory(Intent.CATEGORY_OPENABLE)
+        }
+        startActivityForResult(intent, 42)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 42 && resultCode == RESULT_OK) {
+            data?.data?.let { uri -> openTorrentUri(uri) }
+        }
+    }
+
+    private fun openTorrentUri(uri: Uri) {
+        thread {
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("Could not read that file")
+                if (bytes.size > 20_000_000) throw IllegalStateException("That .torrent is too large")
+                val name = uri.lastPathSegment ?: "torrent"
+                val t = GrabEngine.enqueueTorrentFile(bytes, name)
+                setStatus("Torrent added: ${t.title}")
+                ui.post { render() }
+            } catch (e: Exception) {
+                ui.post { toast("Torrent failed: ${e.message}") }
+            }
+        }
+    }
+
+    /** Entry point for paste/share/view. */
+    fun grab(raw: String) {
+        val url = extractUrl(raw) ?: raw.trim()
+        when {
+            url.startsWith("magnet:") -> {
+                runCatching { GrabEngine.enqueueMagnet(url) }
+                    .onSuccess { setStatus("Magnet added — finding peers"); render() }
+                    .onFailure { toast("Bad magnet link: ${it.message}") }
+            }
+            url.endsWith(".torrent", ignoreCase = true) || url.contains(".torrent?") -> {
+                setStatus("Fetching .torrent file…")
+                thread {
+                    try {
+                        val bytes = java.net.URL(url).openStream().use { it.readBytes() }
+                        val t = GrabEngine.enqueueTorrentFile(bytes, url)
+                        setStatus("Torrent added: ${t.title}")
+                        ui.post { render() }
+                    } catch (e: Exception) {
+                        setStatus(null); ui.post { toast("Torrent fetch failed: ${e.message}") }
+                    }
+                }
+            }
+            LinkExtractor.isPageLink(url) -> extractAndChoose(url)
+            url.startsWith("http://") || url.startsWith("https://") -> {
+                val name = url.substringBefore('?').substringAfterLast('/')
+                    .ifBlank { "download" }
+                val decoded = runCatching { java.net.URLDecoder.decode(name, "UTF-8") }.getOrDefault(name)
+                GrabEngine.enqueueHttp(url, decoded, DownloadNaming.ensureExtension(
+                    DownloadNaming.sanitizeTitle(decoded.substringBeforeLast('.')) +
+                        decoded.substringAfterLast('.', "").let { if (it.isNotBlank()) ".$it" else "" },
+                    null))
+                setStatus("Downloading direct file"); render()
+            }
+            else -> toast("That does not look like a link Grab can use")
+        }
+    }
+
+    private fun extractAndChoose(url: String) {
+        setStatus("Reading page for video streams…")
+        thread {
+            try {
+                val result = LinkExtractor.extract(url)
+                ui.post {
+                    setStatus(null)
+                    val labels = result.options.map { it.label }.toTypedArray()
+                    AlertDialog.Builder(this)
+                        .setTitle(result.title)
+                        .setItems(labels) { _, which ->
+                            val opt = result.options[which]
+                            GrabEngine.enqueueHttp(opt.url, result.title,
+                                DownloadNaming.fileName(result.title, opt.ext))
+                            setStatus("Downloading: ${opt.label}")
+                            render()
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
+            } catch (e: Exception) {
+                setStatus(null)
+                ui.post { toast("Extract failed: ${e.message}") }
+            }
+        }
+    }
+
+    private fun extractUrl(text: String): String? =
+        Regex("""(magnet:\?[^\s]+|https?://[^\s]+)""").find(text)?.value?.trimEnd(')', ']', '"', '\'')
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
+                linkField.setText(extractUrl(text) ?: text)
+                grab(text)
+            }
+            Intent.ACTION_VIEW -> {
+                val data = intent.data ?: return
+                if (data.scheme == "magnet") {
+                    linkField.setText(data.toString()); grab(data.toString())
+                } else openTorrentUri(data)
+            }
+        }
+    }
+
+    private fun openTask(t: GrabTask, inFiles: Boolean = false) {
+        val uri = t.resultUri?.let { Uri.parse(it) }
+        if (uri == null) { toast("File location unknown — check Download/Grab"); return }
+        val mime = MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(t.fileName.substringAfterLast('.', "").lowercase())
+            ?: "*/*"
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (inFiles) setPackage("com.hizvoice.filemanger")
+        }
+        runCatching { startActivity(intent) }
+            .onFailure {
+                if (inFiles) { toast("Files app not found — opening normally"); openTask(t) }
+                else toast("No app can open this file")
+            }
+    }
+
+    private fun showSha(t: GrabTask) {
+        val sha = t.sha256
+        if (sha == null) { toast("SHA not computed for this download"); return }
+        AlertDialog.Builder(this).setTitle("SHA-256").setMessage(sha)
+            .setPositiveButton("Copy") { _, _ ->
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("sha256", sha))
+                toast("SHA-256 copied")
+            }
+            .setNegativeButton("Close", null).show()
+    }
+
+    private fun fmtSize(bytes: Long): String = when {
+        bytes < 1024 -> "$bytes B"
+        bytes < 1024 * 1024 -> "%.1f KB".format(bytes / 1024.0)
+        bytes < 1024L * 1024 * 1024 -> "%.1f MB".format(bytes / 1048576.0)
+        else -> "%.2f GB".format(bytes / 1073741824.0)
+    }
+}
+
+/** Non-blocking progress ring, bottom corner. */
+class ProgressCircle(context: Context, private val accent: Int, private val track: Int) : View(context) {
+    var progress: Float = 0f
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE; textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val stroke = width * 0.11f
+        paint.strokeWidth = stroke
+        val rect = RectF(stroke, stroke, width - stroke, height - stroke)
+        paint.color = track
+        canvas.drawArc(rect, 0f, 360f, false, paint)
+        paint.color = accent
+        canvas.drawArc(rect, -90f, 360f * progress.coerceIn(0f, 1f), false, paint)
+        textPaint.textSize = width * 0.26f
+        canvas.drawText("${(progress * 100).toInt()}%", width / 2f,
+            height / 2f - (textPaint.descent() + textPaint.ascent()) / 2, textPaint)
+    }
+}

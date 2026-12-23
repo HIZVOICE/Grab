@@ -1,0 +1,64 @@
+name: Build Grab APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: 'Publish GitHub release with this tag (e.g. v1.0); empty = build only'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+      - run: chmod +x gradlew
+      - name: Decode fixed signing keystore (if secret set)
+        env:
+          GRAB_KEYSTORE_B64: ${{ secrets.GRAB_KEYSTORE_B64 }}
+          GRAB_KEYSTORE_PASSWORD: ${{ secrets.GRAB_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$GRAB_KEYSTORE_B64" ]; then
+            echo "$GRAB_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/grab.p12"
+            echo "GRAB_KEYSTORE_PATH=$RUNNER_TEMP/grab.p12" >> "$GITHUB_ENV"
+            echo "GRAB_KEYSTORE_PASSWORD=$GRAB_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "Fixed Grab signing key decoded"
+          else
+            echo "No GRAB_KEYSTORE_B64 secret: debug signing"
+          fi
+      - name: Unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Build release APK (R8)
+        run: ./gradlew assembleRelease --stacktrace
+      - name: Package + checksum
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/Grab-V1.apk
+          cd dist && sha256sum Grab-V1.apk | tee Grab-V1.apk.sha256 && ls -la
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Grab-V1
+          path: dist/
+      - name: Publish release
+        if: ${{ github.event.inputs.publish_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.publish_tag }}"
+          gh release create "$TAG" dist/Grab-V1.apk dist/Grab-V1.apk.sha256 \
+            --title "Grab $TAG" \
+            --notes "Grab V1 — small downloader: page-link extractor (no-watermark preferred), torrent/magnet, multi-thread resume/pause/queue, Download/Grab + Recent, Classic + Liquid Glass. Not phone-tested yet." \
+            || gh release upload "$TAG" dist/Grab-V1.apk dist/Grab-V1.apk.sha256 --clobber
