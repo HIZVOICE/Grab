@@ -17,10 +17,13 @@ Kotlin only — no Compose, no AndroidX, no ads, no trackers.
 - Extracted streams carry the page UA/Referer/cookies/Accept to
   every download path (segmented/resume/retry); a refused expired
   stream refreshes itself from the page link once
-- Settings: Wi-Fi only, theme, update check (repo is private, so
-  the check needs an optional read-only GitHub token; without one
-  it says so instead of claiming up-to-date) + auto-check toggle
-- Classic + Liquid Glass themes, word pills, thumb-bottom actions,
+- Settings: Wi-Fi only, theme, update check against the public
+  releases (no sign-in/token), auto check on by default (once a
+  day, silent unless an update exists)
+- Classic + Liquid Glass themes, word-pill bottom sheets for every
+  dialog (Settings, extractor No watermark | Normal | Audio only
+  picker — always shown, task menu, confirm, SHA, updates),
+  thumb-bottom actions, status/nav insets on all surfaces,
   non-blocking progress circle
 - minSdk 26 (Android 8+), targetSdk 35
 
@@ -28,6 +31,8 @@ Extractor reused from Files V1.5.27 work (own code; NewPipeExtractor
 is GPL-3.0, youtubedl-android too big). Login walls, private posts
 and DRM streams fail with a plain message.
 
-Signing: CI signs with the fixed Grab key when the
-`GRAB_KEYSTORE_B64` / `GRAB_KEYSTORE_PASSWORD` repo secrets are set,
-otherwise debug signing.
+Signing: CI signs with the fixed Grab key from the
+`GRAB_KEYSTORE_B64` / `GRAB_KEYSTORE_PASSWORD` repo secrets and
+fails the build if they are missing or the cert does not match —
+no debug-signed release can be published. Keystore/password are
+never committed (see .gitignore).

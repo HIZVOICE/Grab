@@ -133,8 +133,8 @@ class GrabTest {
         assertEquals(UpdateKind.UPDATE_AVAILABLE, r.kind)
         assertTrue(r.url!!.endsWith("/v1.3"))
         assertEquals(UpdateKind.UP_TO_DATE, UpdateCheck.evaluate(body, "1.3").kind)
-        // Private repo without token must never read as up-to-date
-        assertTrue(UpdateCheck.PRIVATE_MESSAGE.contains("private"))
-        assertTrue(UpdateCheck.PRIVATE_MESSAGE.contains("does not mean you are up to date"))
+        // Public repo, tokenless: newer tag reads as update from 1.3 too
+        assertEquals(UpdateKind.UPDATE_AVAILABLE,
+            UpdateCheck.evaluate(body, "1.2").kind)
     }
 }

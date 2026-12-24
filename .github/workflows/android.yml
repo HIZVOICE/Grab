@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_tag:
-        description: 'Publish GitHub release with this tag (e.g. v1.0); empty = build only'
+        description: 'Publish GitHub release with this tag (e.g. v1.3); empty = build only'
         required: false
         default: ''
 
@@ -26,39 +26,43 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
       - run: chmod +x gradlew
-      - name: Decode fixed signing keystore (if secret set)
+      - name: Decode fixed Grab signing keystore (required)
         env:
           GRAB_KEYSTORE_B64: ${{ secrets.GRAB_KEYSTORE_B64 }}
           GRAB_KEYSTORE_PASSWORD: ${{ secrets.GRAB_KEYSTORE_PASSWORD }}
         run: |
-          if [ -n "$GRAB_KEYSTORE_B64" ]; then
-            echo "$GRAB_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/grab.p12"
-            echo "GRAB_KEYSTORE_PATH=$RUNNER_TEMP/grab.p12" >> "$GITHUB_ENV"
-            echo "GRAB_KEYSTORE_PASSWORD=$GRAB_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "Fixed Grab signing key decoded"
-          else
-            echo "No GRAB_KEYSTORE_B64 secret: debug signing"
+          if [ -z "$GRAB_KEYSTORE_B64" ] || [ -z "$GRAB_KEYSTORE_PASSWORD" ]; then
+            echo "::error::GRAB_KEYSTORE secrets missing - refusing to build a debug-signed APK"
+            exit 1
           fi
+          echo "$GRAB_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/grab.p12"
+          echo "GRAB_KEYSTORE_PATH=$RUNNER_TEMP/grab.p12" >> "$GITHUB_ENV"
+          echo "GRAB_KEYSTORE_PASSWORD=$GRAB_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "Fixed Grab signing key decoded"
       - name: Unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
       - name: Build release APK (R8)
         run: ./gradlew assembleRelease --stacktrace
-      - name: Package + checksum
+      - name: Package + verify Grab signing cert
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/Grab-V1.2.apk
-          cd dist && sha256sum Grab-V1.2.apk | tee Grab-V1.2.apk.sha256 && ls -la
+          cp app/build/outputs/apk/release/app-release.apk dist/Grab-V1.3.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/Grab-V1.3.apk | tee certs.txt
+          grep -qi "5de89fd490c8a4708ee4bf7d1e88d10bce4bda9bbdaf6873957badeeb83e89b1" certs.txt || {
+            echo "::error::APK is not signed with the Grab key - refusing to publish"; exit 1; }
+          sha256sum dist/Grab-V1.3.apk | tee dist/Grab-V1.3.apk.sha256
+          ls -la dist
       - uses: actions/upload-artifact@v4
         with:
-          name: Grab-V1.2
-          path: dist/
-      - name: Publish release
+          name: Grab-V1.3
+          path: dist/Grab-V1.3.apk
+      - name: Publish release (direct APK only, no zip)
         if: ${{ github.event.inputs.publish_tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ github.event.inputs.publish_tag }}"
-          gh release create "$TAG" dist/Grab-V1.2.apk dist/Grab-V1.2.apk.sha256 \
-            --title "Grab $TAG" \
-            --notes "Grab V1.2 — TikTok/page streams carry UA+Referer+cookies+Accept to every download path (CDN HTTP 403 fix), TikTok page HTTP 400 retries, expired-stream refresh from page link, Settings update check (private repo: token optional) + auto toggle, foreground service promotes immediately (Android 17 crash class). Not phone-tested yet. CI APK debug-signed until GRAB_KEYSTORE secrets added; install zip APK (Grab key)." \
-            || gh release upload "$TAG" dist/Grab-V1.2.apk dist/Grab-V1.2.apk.sha256 --clobber
+          SHA="$(cut -d' ' -f1 dist/Grab-V1.3.apk.sha256)"
+          NOTES="Grab V1.3 - public release. Word-pill bottom sheets everywhere (Settings, extractor No watermark | Normal | Audio only picker always shown, task menu, confirm, SHA, updates) in Classic + Liquid Glass; status/nav insets on all surfaces; update check works without sign-in/token, auto check on by default (once a day, silent unless update). Grab-key signed, updates over V1.2. SHA-256: $SHA. Not phone-tested yet."
+          gh release create "$TAG" dist/Grab-V1.3.apk --title "Grab $TAG" --notes "$NOTES" \
+            || gh release upload "$TAG" dist/Grab-V1.3.apk --clobber

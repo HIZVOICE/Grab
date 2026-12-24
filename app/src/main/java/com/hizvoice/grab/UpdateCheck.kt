@@ -3,29 +3,20 @@ package com.hizvoice.grab
 import java.net.HttpURLConnection
 import java.net.URL
 
-enum class UpdateKind { UP_TO_DATE, UPDATE_AVAILABLE, PRIVATE_REPO, ERROR }
+enum class UpdateKind { UP_TO_DATE, UPDATE_AVAILABLE, ERROR }
 data class UpdateResult(val kind: UpdateKind, val message: String, val url: String? = null)
 
 /**
- * Update check against the Grab GitHub releases.
- *
- * Honest limit: HIZVOICE/Grab is a PRIVATE repo, so GitHub hides its
- * releases from unauthenticated requests (404). Without a token the
- * check can only say so plainly — it must never claim "up to date"
- * when it could not see the repo. If Hizvoice pastes a fine-grained
- * read-only token in Settings, the same check works for real. The
- * repo is never made public for this.
+ * Update check against the public Grab GitHub releases (V1.3 made
+ * HIZVOICE/Grab public, so no token/sign-in is needed or asked for).
+ * A failed check says so plainly — it never claims "up to date"
+ * when GitHub could not be read.
  */
 object UpdateCheck {
     const val RELEASES_API =
         "https://api.github.com/repos/HIZVOICE/Grab/releases/latest"
-    const val PRIVATE_MESSAGE =
-        "Grab's repo is private, so GitHub will not show its releases " +
-        "without sign-in. Update check needs a read-only GitHub token " +
-        "(Settings) — or just install the newest direct-link build. " +
-        "This does not mean you are up to date."
 
-    fun check(currentVersion: String, token: String?): UpdateResult {
+    fun check(currentVersion: String): UpdateResult {
         val conn = try {
             (URL(RELEASES_API).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 12000; readTimeout = 15000
@@ -33,8 +24,6 @@ object UpdateCheck {
                 setRequestProperty("User-Agent", "Grab/$currentVersion")
                 setRequestProperty("Accept", "application/vnd.github+json")
                 setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-                if (!token.isNullOrBlank())
-                    setRequestProperty("Authorization", "Bearer ${token.trim()}")
             }
         } catch (e: Exception) {
             return UpdateResult(UpdateKind.ERROR, "Update check failed: ${e.message}")
@@ -48,18 +37,16 @@ object UpdateCheck {
                     currentVersion)
                 code == 403 && remaining == "0" -> UpdateResult(
                     UpdateKind.ERROR,
-                    "GitHub rate limit reached — try the update check again later.")
-                code in setOf(401, 403, 404) && token.isNullOrBlank() ->
-                    UpdateResult(UpdateKind.PRIVATE_REPO, PRIVATE_MESSAGE)
-                code in setOf(401, 403) -> UpdateResult(
-                    UpdateKind.ERROR,
-                    "GitHub rejected the saved token (HTTP $code) — it may have " +
-                    "expired or lack access to the private Grab repo.")
+                    "GitHub rate limit reached — try the update check again later. " +
+                    "This does not mean you are up to date.")
                 code == 404 -> UpdateResult(
                     UpdateKind.ERROR,
-                    "No Grab release found on GitHub yet (HTTP 404).")
+                    "No Grab release found on GitHub yet (HTTP 404). " +
+                    "This does not mean you are up to date.")
                 else -> UpdateResult(
-                    UpdateKind.ERROR, "Update check failed (HTTP $code).")
+                    UpdateKind.ERROR,
+                    "Update check failed (HTTP $code). " +
+                    "This does not mean you are up to date.")
             }
         } catch (e: Exception) {
             UpdateResult(UpdateKind.ERROR, "Update check failed: ${e.message}")

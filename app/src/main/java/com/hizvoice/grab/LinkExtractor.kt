@@ -104,11 +104,15 @@ data class StreamHeaders(
     }
 }
 
+/** What the picker pill says: clean stream, ordinary stream, audio. */
+enum class ExtractKind { NO_WATERMARK, NORMAL, AUDIO }
+
 /** One downloadable stream found on a page link, with its headers. */
 data class ExtractOption(
     val label: String, val url: String, val ext: String,
     val audioOnly: Boolean = false,
-    val headers: StreamHeaders = StreamHeaders.default()
+    val headers: StreamHeaders = StreamHeaders.default(),
+    val kind: ExtractKind = if (audioOnly) ExtractKind.AUDIO else ExtractKind.NORMAL
 )
 data class ExtractResult(
     val title: String, val options: List<ExtractOption>,
@@ -177,7 +181,7 @@ object LinkExtractor {
         if (muxed != null) for (i in 0 until muxed.length()) {
             val f = muxed.getJSONObject(i); val u = unescape(f.optString("url")); if (u.isBlank()) continue
             val mime = f.optString("mimeType"); val ext = DownloadNaming.extFromMime(mime) ?: "mp4"
-            opts += ExtractOption("Video ${f.optString("qualityLabel").ifBlank { f.optInt("height").toString() + "p" }}", u, ext, headers = headers)
+            opts += ExtractOption("Normal \u00b7 ${f.optString("qualityLabel").ifBlank { f.optInt("height").toString() + "p" }}", u, ext, headers = headers)
         }
         val adaptive = sd.optJSONArray("adaptiveFormats")
         var bestAudio: ExtractOption? = null; var bestBitrate = -1
@@ -186,7 +190,7 @@ object LinkExtractor {
             val mime = f.optString("mimeType")
             if (mime.startsWith("audio") && f.optInt("bitrate") > bestBitrate) {
                 bestBitrate = f.optInt("bitrate")
-                bestAudio = ExtractOption("Audio only", u, DownloadNaming.extFromMime(mime) ?: "m4a", true, headers)
+                bestAudio = ExtractOption("Audio only", u, DownloadNaming.extFromMime(mime) ?: "m4a", true, headers, ExtractKind.AUDIO)
             }
         }
         bestAudio?.let { opts += it }
@@ -336,13 +340,26 @@ object LinkExtractor {
                 .forEach { buckets[3] += unescape(it.value) }
         }
         val streamHeaders = page.headers.forStream(page.finalUrl)
-        val opts = buckets.flatten().map { it.trim() }
-            .filter { it.startsWith("http") && !it.contains(".m3u8") }
-            .distinct().take(6).mapIndexed { i, u ->
-                ExtractOption(
-                    if (i == 0) "Video (best / no watermark if exposed)" else "Video option ${i + 1}",
-                    u, "mp4", headers = streamHeaders)
+        // Bucket 0 = clean/no-watermark fields (playAddr & friends);
+        // every other bucket is a Normal stream (og:video, SD,
+        // downloadAddr may carry a watermark). Keep the best bucket
+        // per URL so the picker pills tell the truth.
+        val seen = LinkedHashMap<String, ExtractKind>()
+        buckets.forEachIndexed { bucket, urls ->
+            val kind = if (bucket == 0) ExtractKind.NO_WATERMARK else ExtractKind.NORMAL
+            for (u in urls) {
+                val clean = u.trim()
+                if (clean.startsWith("http") && !clean.contains(".m3u8") && clean !in seen)
+                    seen[clean] = kind
             }
+        }
+        val counts = mutableMapOf<ExtractKind, Int>()
+        val opts = seen.entries.take(6).map { (u, kind) ->
+            val n = (counts[kind] ?: 0) + 1; counts[kind] = n
+            val base = if (kind == ExtractKind.NO_WATERMARK) "No watermark" else "Normal"
+            ExtractOption(if (n == 1) base else "$base $n", u, "mp4",
+                headers = streamHeaders, kind = kind)
+        }
         return unescape(title) to opts
     }
 

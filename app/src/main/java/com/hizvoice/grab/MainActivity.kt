@@ -2,7 +2,7 @@ package com.hizvoice.grab
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -13,6 +13,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -21,6 +22,7 @@ import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
+import android.view.WindowInsets
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.MimeTypeMap
@@ -64,6 +66,10 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         GrabEngine.init(this)
         glass = getSharedPreferences("grab", MODE_PRIVATE).getBoolean("glass", false)
+        // V1.3: repo is public, update check needs no token — drop any
+        // token saved by V1.2 so it is never sent again.
+        prefs().edit().remove("githubToken").apply()
+        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
         buildUi()
         GrabEngine.listener = { ui.post { render() } }
         render()
@@ -124,7 +130,131 @@ class MainActivity : Activity() {
         ).apply { bottomMargin = dp(10) }
     }
 
+
+    /** [left, top, right, bottom] system-bar + cutout insets. */
+    private fun systemInsets(insets: WindowInsets): List<Int> =
+        if (Build.VERSION.SDK_INT >= 30) {
+            val bars = insets.getInsets(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            listOf(bars.left, bars.top, bars.right, bars.bottom)
+        } else @Suppress("DEPRECATION") listOf(
+            insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
+            insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+
+    // ---------- Word-pill bottom sheets (no plain dialogs anywhere) ----------
+    private class SheetAction(
+        val label: String, val filled: Boolean = false,
+        val danger: Boolean = false, val keepOpen: Boolean = false,
+        val onClick: () -> Unit
+    )
+
+    private fun sheetPill(a: SheetAction, onTap: () -> Unit): TextView =
+        TextView(this).apply {
+            text = a.label; textSize = 15f; gravity = Gravity.CENTER
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(16), dp(13), dp(16), dp(13))
+            setTextColor(when {
+                a.filled -> accentText
+                a.danger -> danger
+                else -> textMain
+            })
+            background = GradientDrawable().apply {
+                cornerRadius = dp(999).toFloat()
+                setColor(if (a.filled) accent else card)
+                setStroke(dp(1), when {
+                    a.filled -> accent
+                    a.danger -> danger
+                    else -> cardStroke
+                })
+            }
+            isClickable = true; isFocusable = true
+            setOnClickListener { onTap() }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) }
+        }
+
+    /**
+     * Every former AlertDialog is this sheet: title, plain-words
+     * subtitle, stacked word pills, Cancel/Close pill at the very
+     * bottom in the thumb zone, nav-bar inset padding, Classic or
+     * Liquid Glass colours. [build] re-runs for keepOpen toggles so
+     * Settings state pills refresh in place.
+     */
+    private fun pillSheet(
+        title: String, subtitle: String?, cancelLabel: String = "Close",
+        build: () -> List<SheetAction>
+    ) {
+        val dialog = Dialog(this)
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(16))
+            background = GradientDrawable().apply {
+                val r = dp(28).toFloat()
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+                setColor(if (glass) Color.argb(244, 22, 27, 44)
+                         else Color.parseColor("#121722"))
+                setStroke(dp(1), cardStroke)
+            }
+        }
+        sheet.addView(View(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(999).toFloat(); setColor(cardStroke)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(5)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(12)
+            }
+        })
+        sheet.addView(TextView(this).apply {
+            text = title; textSize = 18f; setTextColor(textMain)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            maxLines = 2
+        })
+        if (!subtitle.isNullOrBlank()) sheet.addView(TextView(this).apply {
+            text = subtitle; textSize = 13.5f; setTextColor(textDim)
+            setPadding(0, dp(4), 0, dp(12))
+            setTextIsSelectable(true)
+        })
+        val actionsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply { addView(actionsBox) }
+        fun renderActions() {
+            actionsBox.removeAllViews()
+            val actions = build()
+            for (a in actions) actionsBox.addView(sheetPill(a) {
+                if (a.keepOpen) { a.onClick(); renderActions() }
+                else { dialog.dismiss(); a.onClick() }
+            })
+            scroll.layoutParams = LinearLayout.LayoutParams(-1,
+                minOf(dp(58) * actions.size,
+                    (resources.displayMetrics.heightPixels * 0.52).toInt()))
+            scroll.requestLayout()
+        }
+        renderActions()
+        sheet.addView(scroll)
+        sheet.addView(sheetPill(SheetAction(cancelLabel) {}) { dialog.dismiss() }.apply {
+            (layoutParams as LinearLayout.LayoutParams).apply {
+                bottomMargin = 0; topMargin = dp(4)
+            }
+        })
+        // Sheet clears nav bar / cutout on every device.
+        sheet.setOnApplyWindowInsetsListener { _, insets ->
+            val (l, _, r, b) = systemInsets(insets)
+            sheet.setPadding(dp(16) + l, dp(10), dp(16) + r, dp(16) + b)
+            insets
+        }
+        dialog.setContentView(sheet)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            setDimAmount(0.55f)
+        }
+        dialog.show()
+        sheet.requestApplyInsets()
+    }
+
     private fun buildUi() {
+        window.statusBarColor = bg
+        window.navigationBarColor = bg
         val root = FrameLayout(this)
         root.setBackgroundColor(bg)
         if (glass) {
@@ -224,14 +354,17 @@ class MainActivity : Activity() {
         })
         root.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
 
-        // Status/navigation bar insets: header pills must not overlap
-        // the status bar (phone bug V1), thumb bar clears nav bar.
+        // Status/navigation/cutout insets on every surface: header
+        // pills never sit under the status bar, thumb bar and sheets
+        // clear the nav bar (targetSdk 35 is edge-to-edge).
         root.setOnApplyWindowInsetsListener { _, insets ->
-            column.setPadding(0, insets.systemWindowInsetTop, 0, 0)
-            (bottom.layoutParams as FrameLayout.LayoutParams).bottomMargin =
-                insets.systemWindowInsetBottom
+            val (l, t, r, b) = systemInsets(insets)
+            column.setPadding(l, t, r, 0)
+            (bottom.layoutParams as FrameLayout.LayoutParams).apply {
+                bottomMargin = b; leftMargin = l; rightMargin = r
+            }
             (circle.layoutParams as FrameLayout.LayoutParams).bottomMargin =
-                dp(92) + insets.systemWindowInsetBottom
+                dp(92) + b
             bottom.requestLayout(); circle.requestLayout()
             insets
         }
@@ -313,136 +446,112 @@ class MainActivity : Activity() {
     }
 
     private fun taskMenu(t: GrabTask) {
-        val items = mutableListOf("Copy link")
-        if (t.state == TaskState.DONE) items += "Open in Files"
-        if (t.state == TaskState.RUNNING || t.state == TaskState.QUEUED || t.state == TaskState.PAUSED)
-            items += "Cancel download"
-        items += "Remove from list"
-        AlertDialog.Builder(this).setTitle(t.title)
-            .setItems(items.toTypedArray()) { _, which ->
-                when (items[which]) {
-                    "Copy link" -> {
-                        val cm = getSystemService(ClipboardManager::class.java)
-                        cm.setPrimaryClip(ClipData.newPlainText("link", t.url))
-                        toast("Link copied")
-                    }
-                    "Open in Files" -> openTask(t, inFiles = true)
-                    "Cancel download" -> confirm("Cancel this download?",
-                        "Progress is kept — Resume continues where it stopped.") {
-                        GrabEngine.cancel(t); render()
-                    }
-                    "Remove from list" -> confirm("Remove from list?",
-                        "The downloaded file in Download/Grab is not deleted.") {
-                        GrabEngine.remove(t); render()
-                    }
+        pillSheet(t.title, t.status, cancelLabel = "Cancel") {
+            val actions = mutableListOf(SheetAction("Copy link") {
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("link", t.url))
+                toast("Link copied")
+            })
+            if (t.state == TaskState.DONE)
+                actions += SheetAction("Open in Files") { openTask(t, inFiles = true) }
+            if (t.state == TaskState.RUNNING || t.state == TaskState.QUEUED ||
+                t.state == TaskState.PAUSED)
+                actions += SheetAction("Cancel download", danger = true) {
+                    confirm("Cancel this download?",
+                        "Progress is kept — Resume continues where it stopped.",
+                        "Yes, cancel") { GrabEngine.cancel(t); render() }
                 }
-            }.show()
+            actions += SheetAction("Remove from list", danger = true) {
+                confirm("Remove from list?",
+                    "The downloaded file in Download/Grab is not deleted.",
+                    "Yes, remove") { GrabEngine.remove(t); render() }
+            }
+            actions
+        }
     }
 
-    private fun confirm(title: String, body: String, action: () -> Unit) {
-        AlertDialog.Builder(this).setTitle(title).setMessage(body)
-            .setPositiveButton("Yes") { _, _ -> action() }
-            .setNegativeButton("Keep", null).show()
+    private fun confirm(title: String, body: String, yesLabel: String,
+                        action: () -> Unit) {
+        pillSheet(title, body, cancelLabel = "Keep") {
+            listOf(SheetAction(yesLabel, filled = true) { action() })
+        }
     }
 
     // ---------- Settings + update check ----------
     private fun prefs() = getSharedPreferences("grab", MODE_PRIVATE)
     private fun appVersion(): String = runCatching {
         packageManager.getPackageInfo(packageName, 0).versionName
-    }.getOrNull() ?: "1.2"
+    }.getOrNull() ?: "1.3"
 
     private fun showSettings() {
-        val auto = prefs().getBoolean("autoUpdateCheck", false)
-        val hasToken = !prefs().getString("githubToken", null).isNullOrBlank()
-        val items = arrayOf(
-            "Wi-Fi only: " + if (GrabEngine.wifiOnly) "On" else "Off",
-            "Theme: " + if (glass) "Liquid Glass" else "Classic",
-            "Auto update check: " + if (auto) "On" else "Off",
-            "Check for updates now",
-            if (hasToken) "GitHub token: saved (tap to change/clear)"
-            else "GitHub token: none (private repo check needs one)",
-            "Grab ${appVersion()} — downloads save to Download/Grab"
-        )
-        AlertDialog.Builder(this).setTitle("Settings")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> {
-                        GrabEngine.updateWifiOnly(!GrabEngine.wifiOnly)
-                        toast(if (GrabEngine.wifiOnly) "Downloads wait for Wi-Fi"
-                              else "Downloads use any connection")
-                        showSettings()
-                    }
-                    1 -> {
-                        glass = !glass
-                        prefs().edit().putBoolean("glass", glass).apply()
-                        buildUi(); render()
-                    }
-                    2 -> {
-                        prefs().edit().putBoolean("autoUpdateCheck", !auto).apply()
-                        toast(if (!auto) "Grab checks for updates on launch"
-                              else "Auto update check off")
-                        showSettings()
-                    }
-                    3 -> checkUpdates(manual = true)
-                    4 -> editToken()
-                    5 -> toast("Grab ${appVersion()} by HIZVOICE")
+        pillSheet("Settings",
+            "Grab ${appVersion()} by HIZVOICE · downloads save to Download/Grab",
+            cancelLabel = "Close") {
+            val auto = prefs().getBoolean("autoUpdateCheck", true)
+            listOf(
+                SheetAction(
+                    "Wi-Fi only — " + if (GrabEngine.wifiOnly) "On" else "Off",
+                    filled = GrabEngine.wifiOnly, keepOpen = true) {
+                    GrabEngine.updateWifiOnly(!GrabEngine.wifiOnly)
+                    toast(if (GrabEngine.wifiOnly) "Downloads wait for Wi-Fi"
+                          else "Downloads use any connection")
+                },
+                SheetAction("Theme — Classic", filled = !glass) {
+                    if (glass) { setGlass(false) } else showSettings()
+                },
+                SheetAction("Theme — Liquid Glass", filled = glass) {
+                    if (!glass) { setGlass(true) } else showSettings()
+                },
+                SheetAction(
+                    "Auto update check — " + if (auto) "On" else "Off",
+                    filled = auto, keepOpen = true) {
+                    prefs().edit().putBoolean("autoUpdateCheck", !auto).apply()
+                    toast(if (!auto) "Grab checks for updates on launch (once a day)"
+                          else "Auto update check off")
+                },
+                SheetAction("Check for updates now", filled = true) {
+                    checkUpdates(manual = true)
                 }
-            }
-            .setNegativeButton("Close", null).show()
+            )
+        }
     }
 
-    private fun editToken() {
-        val field = EditText(this).apply {
-            hint = "Fine-grained read-only GitHub token"
-            inputType = InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(prefs().getString("githubToken", "") ?: "")
-        }
-        AlertDialog.Builder(this)
-            .setTitle("GitHub token (optional)")
-            .setMessage("Grab's repo is private, so update check cannot see " +
-                "releases without a token. A fine-grained token with read-only " +
-                "Contents access to HIZVOICE/Grab is enough. It stays on this " +
-                "phone and is only sent to api.github.com.")
-            .setView(field)
-            .setPositiveButton("Save") { _, _ ->
-                val v = field.text.toString().trim()
-                prefs().edit().putString("githubToken", v.ifBlank { null }).apply()
-                toast(if (v.isBlank()) "Token cleared" else "Token saved")
-            }
-            .setNeutralButton("Clear") { _, _ ->
-                prefs().edit().remove("githubToken").apply()
-                toast("Token cleared")
-            }
-            .setNegativeButton("Cancel", null).show()
+    private fun setGlass(on: Boolean) {
+        glass = on
+        prefs().edit().putBoolean("glass", glass).apply()
+        buildUi(); render()
+        showSettings() // reopen in the new theme so the change is visible
     }
 
     private fun maybeAutoUpdateCheck() {
-        if (prefs().getBoolean("autoUpdateCheck", false)) checkUpdates(manual = false)
+        // Default on, at most once a day, silent unless an update exists.
+        if (!prefs().getBoolean("autoUpdateCheck", true)) return
+        val last = prefs().getLong("lastAutoUpdateCheck", 0L)
+        if (System.currentTimeMillis() - last < 24L * 60 * 60 * 1000) return
+        prefs().edit().putLong("lastAutoUpdateCheck",
+            System.currentTimeMillis()).apply()
+        checkUpdates(manual = false)
     }
 
     private fun checkUpdates(manual: Boolean) {
         if (manual) setStatus("Checking for updates…")
         thread {
-            val result = UpdateCheck.check(
-                appVersion(), prefs().getString("githubToken", null))
+            val result = UpdateCheck.check(appVersion())
             ui.post {
                 if (manual) {
                     setStatus(null)
-                    val dlg = AlertDialog.Builder(this)
-                        .setTitle("Updates")
-                        .setMessage(result.message)
-                        .setNegativeButton("Close", null)
-                    if (result.kind == UpdateKind.UPDATE_AVAILABLE && result.url != null)
-                        dlg.setPositiveButton("Open release") { _, _ ->
-                            runCatching {
-                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(result.url)))
-                            }.onFailure { toast("Could not open the release page") }
-                        }
-                    dlg.show()
+                    pillSheet("Updates", result.message, cancelLabel = "Close") {
+                        if (result.kind == UpdateKind.UPDATE_AVAILABLE &&
+                            result.url != null)
+                            listOf(SheetAction("Open release", filled = true) {
+                                runCatching {
+                                    startActivity(Intent(Intent.ACTION_VIEW,
+                                        Uri.parse(result.url)))
+                                }.onFailure { toast("Could not open the release page") }
+                            })
+                        else emptyList()
+                    }
                 } else if (result.kind == UpdateKind.UPDATE_AVAILABLE) {
-                    // Auto check stays silent unless there is news:
-                    // no private-repo nag on every launch.
                     setStatus(result.message + " — Settings, Check for updates now")
                 }
             }
@@ -560,22 +669,41 @@ class MainActivity : Activity() {
                 val result = LinkExtractor.extract(url)
                 ui.post {
                     setStatus(null)
-                    val labels = result.options.map { it.label }.toTypedArray()
-                    AlertDialog.Builder(this)
-                        .setTitle(result.title)
-                        .setItems(labels) { _, which ->
-                            val opt = result.options[which]
-                            GrabEngine.enqueueHttp(opt.url, result.title,
-                                DownloadNaming.fileName(result.title, opt.ext),
-                                headers = opt.headers,
-                                sourceUrl = result.sourceUrl.ifBlank { url },
-                                optionLabel = opt.label,
-                                audioOnly = opt.audioOnly)
-                            setStatus("Downloading: ${opt.label}")
-                            render()
+                    // Picker ALWAYS shows — even a single stream —
+                    // so video vs audio is Hizvoice's choice, never a
+                    // silent default. Order: No watermark, Normal
+                    // (qualities), Audio only.
+                    val ordered = result.options.sortedBy {
+                        when (it.kind) {
+                            ExtractKind.NO_WATERMARK -> 0
+                            ExtractKind.NORMAL -> 1
+                            ExtractKind.AUDIO -> 2
                         }
-                        .setNegativeButton("Cancel", null)
-                        .show()
+                    }
+                    pillSheet(result.title,
+                        "Choose what to download — nothing starts until you tap a pill.",
+                        cancelLabel = "Cancel") {
+                        val actions = ordered.mapIndexed { i, opt ->
+                            SheetAction(opt.label, filled = i == 0) {
+                                GrabEngine.enqueueHttp(opt.url, result.title,
+                                    DownloadNaming.fileName(result.title, opt.ext),
+                                    headers = opt.headers,
+                                    sourceUrl = result.sourceUrl.ifBlank { url },
+                                    optionLabel = opt.label,
+                                    audioOnly = opt.audioOnly)
+                                setStatus("Downloading: ${opt.label}")
+                                render()
+                            }
+                        }.toMutableList()
+                        if (ordered.none { it.kind == ExtractKind.AUDIO })
+                            actions += SheetAction(
+                                "Audio only — not exposed by this page",
+                                keepOpen = true) {
+                                toast("This page exposes no separate audio " +
+                                    "stream — pick a video pill above")
+                            }
+                        actions
+                    }
                 }
             } catch (e: Exception) {
                 setStatus(null)
@@ -625,13 +753,13 @@ class MainActivity : Activity() {
     private fun showSha(t: GrabTask) {
         val sha = t.sha256
         if (sha == null) { toast("SHA not computed for this download"); return }
-        AlertDialog.Builder(this).setTitle("SHA-256").setMessage(sha)
-            .setPositiveButton("Copy") { _, _ ->
+        pillSheet("SHA-256", sha, cancelLabel = "Close") {
+            listOf(SheetAction("Copy", filled = true) {
                 getSystemService(ClipboardManager::class.java)
                     .setPrimaryClip(ClipData.newPlainText("sha256", sha))
                 toast("SHA-256 copied")
-            }
-            .setNegativeButton("Close", null).show()
+            })
+        }
     }
 
     private fun fmtSize(bytes: Long): String = when {

@@ -5,3 +5,10 @@ app/build/
 local.properties
 *.p12
 *.keystore
+*.jks
+*.idsig
+*.apk
+password.txt
+GRAB_KEYSTORE_B64.txt
+signing/
+.env*
