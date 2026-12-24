@@ -53,6 +53,13 @@ class GrabTask(
     // segment progress for HTTP resume (byte offsets reached per segment)
     @Volatile var segments: LongArray = LongArray(0)
     @Volatile var segmentCount: Int = 0
+    // V1.2: page identity (UA/Referer/cookies/Accept) captured at
+    // extraction; replayed on probe, every segment, resume, retry.
+    // Persisted with the task so pause/app-restart keep it.
+    @Volatile var headers: StreamHeaders? = null
+    @Volatile var sourceUrl: String? = null   // page link, for stream refresh
+    @Volatile var optionLabel: String? = null
+    @Volatile var audioOnly: Boolean = false
     val createdAt: Long = System.currentTimeMillis()
     val progress: Float get() = if (total > 0) (downloaded.toFloat() / total).coerceIn(0f, 1f) else 0f
 }
@@ -72,8 +79,16 @@ object GrabEngine {
 
     fun stagingDir(): File = File(app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Grab").apply { mkdirs() }
 
-    fun enqueueHttp(url: String, title: String, fileName: String): GrabTask {
+    fun enqueueHttp(
+        url: String, title: String, fileName: String,
+        headers: StreamHeaders? = null, sourceUrl: String? = null,
+        optionLabel: String? = null, audioOnly: Boolean = false
+    ): GrabTask {
         val t = GrabTask(UUID.randomUUID().toString(), TaskKind.HTTP, url, title, fileName)
+        t.headers = headers ?: StreamHeaders.default()
+        t.sourceUrl = sourceUrl
+        t.optionLabel = optionLabel
+        t.audioOnly = audioOnly
         add(t); return t
     }
     fun enqueueMagnet(uri: String): GrabTask {
@@ -161,28 +176,89 @@ object GrabEngine {
     }
 
     // ---------- HTTP: multi-thread segments + resume ----------
+    private data class Probe(
+        val code: Int, val total: Long, val ranges: Boolean,
+        val mime: String?, val dispositionName: String?
+    )
+
+    private fun probe(t: GrabTask, useRange: Boolean): Probe {
+        var total = t.total; var ranges = false
+        var mime: String? = null; var dispositionName: String? = null
+        val conn = open(t, t.url, if (useRange) "bytes=0-0" else null)
+        val code = conn.responseCode
+        mime = conn.contentType
+        dispositionName = conn.getHeaderField("Content-Disposition")
+            ?.substringAfter("filename=", "")?.trim('"', ' ', ';')?.ifBlank { null }
+        if (code == 206) {
+            ranges = true
+            val cr = conn.getHeaderField("Content-Range") // bytes 0-0/12345
+            total = cr?.substringAfter('/')?.toLongOrNull() ?: total
+        } else if (code == 200) {
+            total = conn.contentLengthLong.takeIf { it > 0 } ?: total
+            ranges = conn.getHeaderField("Accept-Ranges")
+                ?.contains("bytes", ignoreCase = true) == true && useRange
+        }
+        conn.disconnect()
+        return Probe(code, total, ranges, mime, dispositionName)
+    }
+
+    /**
+     * CDN refused even with page headers (expired signed URL is the
+     * usual cause): re-read the page link once for a fresh stream +
+     * fresh cookies, matching the quality/audio pick. Progress is
+     * reset — mixing bytes from two encodes would corrupt the file.
+     */
+    private fun refreshStream(t: GrabTask): Boolean {
+        val source = t.sourceUrl ?: return false
+        if (!LinkExtractor.isPageLink(source)) return false
+        t.status = "Stream refused — refreshing from page link"; notifyUi()
+        val result = runCatching { LinkExtractor.extract(source) }.getOrNull()
+            ?: return false
+        val opt = result.options.firstOrNull { it.label == t.optionLabel }
+            ?: result.options.firstOrNull { it.audioOnly == t.audioOnly }
+            ?: result.options.firstOrNull() ?: return false
+        t.url = opt.url
+        t.headers = opt.headers
+        t.optionLabel = opt.label
+        t.segments = LongArray(0); t.segmentCount = 0
+        t.downloaded = 0; t.total = 0
+        runCatching { partFile(t).delete() }
+        persist(); notifyUi()
+        return true
+    }
+
     private fun runHttp(t: GrabTask) {
         val part = partFile(t)
-        // Probe: range support + total size + filename/mime hints
-        var total = t.total
-        var ranges = false
-        var mime: String? = null
-        var dispositionName: String? = null
-        runCatching {
-            val conn = open(t.url).apply { setRequestProperty("Range", "bytes=0-0") }
-            val code = conn.responseCode
-            mime = conn.contentType
-            dispositionName = conn.getHeaderField("Content-Disposition")
-                ?.substringAfter("filename=", "")?.trim('"', ' ', ';')?.ifBlank { null }
-            if (code == 206) {
-                ranges = true
-                val cr = conn.getHeaderField("Content-Range") // bytes 0-0/12345
-                total = cr?.substringAfter('/')?.toLongOrNull() ?: total
-            } else if (code == 200) {
-                total = conn.contentLengthLong.takeIf { it > 0 } ?: total
+        // Probe with the captured page headers. Some CDNs refuse a
+        // Range probe but serve a plain GET; try plain before failing.
+        // A refused probe on an extracted stream triggers one
+        // re-extract from the source page (fresh signed URL/cookies).
+        var probeResult: Probe? = null
+        var refreshed = false
+        while (true) {
+            var pr = runCatching { probe(t, useRange = true) }.getOrNull()
+            if (pr != null && pr.code in setOf(400, 401, 403, 405, 410, 416)) {
+                val plain = runCatching { probe(t, useRange = false) }.getOrNull()
+                if (plain != null && plain.code in 200..299) pr = plain
             }
-            conn.disconnect()
+            if (pr != null && pr.code in setOf(400, 401, 403, 410) &&
+                !refreshed && refreshStream(t)) {
+                refreshed = true
+                continue
+            }
+            probeResult = pr
+            break
         }
+        val pr = probeResult
+        if (pr != null && pr.code !in 200..299) throw IllegalStateException(
+            "CDN refused the download (HTTP ${pr.code}) even with the page " +
+            "headers/cookies" + if (t.sourceUrl != null)
+                " — the stream link may have expired; re-share the page link to Grab"
+            else " — the link may have expired or need login")
+        var total = pr?.total ?: t.total
+        val ranges = pr?.ranges ?: false
+        val mime = pr?.mime
+        val dispositionName = pr?.dispositionName
         if (total > 0) t.total = total
         if (dispositionName != null && t.fileName.startsWith("download")) {
             t.fileName = DownloadNaming.sanitizeTitle(dispositionName.substringBeforeLast('.')) +
@@ -241,11 +317,21 @@ object GrabEngine {
         while (true) {
             if (t.cancelled.get() || t.paused.get()) return
             try {
-                val conn = open(t.url)
-                if (ranges && total > 0) conn.setRequestProperty("Range", "bytes=$pos-${segEnd - 1}")
-                else if (pos > 0 && segCount == 1) conn.setRequestProperty("Range", "bytes=$pos-")
+                val range = when {
+                    ranges && total > 0 -> "bytes=$pos-${segEnd - 1}"
+                    pos > 0 && segCount == 1 -> "bytes=$pos-"
+                    else -> null
+                }
+                val conn = open(t, t.url, range)
                 val code = conn.responseCode
-                if (code !in 200..299) throw IllegalStateException("Server refused (HTTP $code)")
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    throw IllegalStateException(
+                        "Server refused (HTTP $code)" +
+                        if (code in setOf(401, 403, 410) && t.sourceUrl != null)
+                            " — tap Resume and Grab refreshes the stream from the page link"
+                        else "")
+                }
                 if (pos > segStart && code == 200 && segCount == 1) {
                     // server ignored Range: restart single stream
                     counter.addAndGet(-t.segments[seg]); t.segments[seg] = 0; pos = segStart
@@ -282,12 +368,38 @@ object GrabEngine {
         }
     }
 
-    private fun open(url: String): HttpURLConnection =
-        (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15000; readTimeout = 30000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
+    /**
+     * Open a stream URL replaying the captured page headers on every
+     * hop. Redirects are followed manually: HttpURLConnection's auto
+     * follow drops Referer/Cookie on cross-host hops, which is
+     * exactly what TikTok/FB CDNs check (HTTP 403). Set-Cookie from
+     * each hop joins the task jar for later segments/resume.
+     */
+    private fun open(t: GrabTask, url: String, range: String?): HttpURLConnection {
+        var current = url
+        repeat(8) {
+            val headers = t.headers ?: StreamHeaders.default()
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15000; readTimeout = 30000
+                instanceFollowRedirects = false
+                headers.applyTo(this)
+                if (range != null) setRequestProperty("Range", range)
+            }
+            val code = conn.responseCode
+            val updated = headers.withResponseCookies(conn)
+            if (updated != headers) { t.headers = updated; persist() }
+            if (code in 301..308) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (!loc.isNullOrBlank()) {
+                    current = URL(URL(current), loc).toString()
+                    return@repeat
+                }
+            }
+            return conn
         }
+        throw IllegalStateException("Too many redirects — link may have expired")
+    }
 
     // ---------- Torrent ----------
     private fun runTorrent(t: GrabTask) {
@@ -394,6 +506,10 @@ object GrabEngine {
                     put("downloaded", t.downloaded); put("total", t.total)
                     put("resultUri", t.resultUri ?: ""); put("resultPath", t.resultPath ?: "")
                     put("sha256", t.sha256 ?: "")
+                    put("headers", t.headers?.encode() ?: "")
+                    put("sourceUrl", t.sourceUrl ?: "")
+                    put("optionLabel", t.optionLabel ?: "")
+                    put("audioOnly", t.audioOnly)
                     put("segmentCount", t.segmentCount)
                     put("segments", JSONArray(t.segments.toList()))
                 })
@@ -417,6 +533,10 @@ object GrabEngine {
                 t.resultUri = o.optString("resultUri").ifBlank { null }
                 t.resultPath = o.optString("resultPath").ifBlank { null }
                 t.sha256 = o.optString("sha256").ifBlank { null }
+                t.headers = StreamHeaders.decode(o.optString("headers"))
+                t.sourceUrl = o.optString("sourceUrl").ifBlank { null }
+                t.optionLabel = o.optString("optionLabel").ifBlank { null }
+                t.audioOnly = o.optBoolean("audioOnly")
                 t.segmentCount = o.optInt("segmentCount")
                 val segs = o.optJSONArray("segments")
                 if (segs != null) t.segments = LongArray(segs.length()) { segs.optLong(it) }
@@ -435,9 +555,14 @@ object GrabEngine {
     fun updateWifiOnly(v: Boolean) { wifiOnly = v; persist() }
 
     private fun startService() {
+        // Guarded start: on Android 12+ a background start can throw
+        // ForegroundServiceStartNotAllowedException. The download
+        // itself runs in this process pool either way; the service
+        // is the keep-alive + notification, never a crash source.
         runCatching {
             val intent = Intent(app, GrabService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(intent) else app.startService(intent)
+            if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(intent)
+            else app.startService(intent)
         }
     }
 
@@ -448,10 +573,61 @@ object GrabEngine {
     }
 }
 
+/**
+ * Download foreground service — the ONLY service in Grab.
+ *
+ * Crash class audited for V1.2 (Files V1.5.28 on Android 17:
+ * ForegroundServiceDidNotStartInTime): startForeground() is the
+ * first thing in BOTH onCreate and onStartCommand, before engine
+ * init or any other work, with the notification channel created
+ * before it. Typed dataSync (manifest permission + type match).
+ * If the typed call is rejected, fall back to the untyped call
+ * immediately rather than dying unpromoted.
+ */
 class GrabService : Service() {
+    private val polling = AtomicBoolean(false)
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        promoteToForeground("Downloads ready")
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Promote FIRST — before init/restore or anything that
+        // could delay past the system's startForeground deadline.
+        promoteToForeground(notificationText())
         GrabEngine.init(this)
+        promoteToForeground(notificationText())
+        if (polling.compareAndSet(false, true)) {
+            Thread {
+                try {
+                    while (true) {
+                        Thread.sleep(3000)
+                        if (GrabEngine.activeCount() == 0) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                            break
+                        }
+                        promoteToForeground(notificationText())
+                    }
+                } catch (e: InterruptedException) {
+                    // service going away; nothing to clean up
+                } finally {
+                    polling.set(false)
+                }
+            }.start()
+        }
+        return START_STICKY
+    }
+
+    private fun notificationText(): String {
+        val active = runCatching { GrabEngine.activeCount() }.getOrDefault(0)
+        return if (active > 0) "Downloading ($active active)" else "Downloads ready"
+    }
+
+    private fun promoteToForeground(text: String) {
         val channelId = "grab_downloads"
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) {
@@ -459,25 +635,26 @@ class GrabService : Service() {
                 NotificationManager.IMPORTANCE_LOW))
         }
         val open = PendingIntent.getActivity(this, 0,
-            Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val active = GrabEngine.activeCount()
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val active = runCatching { GrabEngine.activeCount() }.getOrDefault(0)
         val notif: Notification = Notification.Builder(this, channelId)
             .setContentTitle("Grab")
-            .setContentText(if (active > 0) "Downloading ($active active)" else "Downloads ready")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentIntent(open)
             .setOngoing(active > 0)
             .build()
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(1, notif, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else startForeground(1, notif)
-        // Poll: refresh notification, stop when nothing active
-        Thread {
-            while (true) {
-                Thread.sleep(3000)
-                if (GrabEngine.activeCount() == 0) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); break }
-            }
-        }.start()
-        return START_STICKY
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(1, notif,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else startForeground(1, notif)
+        } catch (e: Exception) {
+            // Typed promotion rejected (type/permission mismatch on a
+            // future Android): untyped is still a promotion, which
+            // is what the deadline actually checks.
+            runCatching { startForeground(1, notif) }
+        }
     }
 }

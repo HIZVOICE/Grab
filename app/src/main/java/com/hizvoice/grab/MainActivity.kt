@@ -69,6 +69,7 @@ class MainActivity : Activity() {
         render()
         requestPerms()
         handleIntent(intent)
+        maybeAutoUpdateCheck()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -150,15 +151,8 @@ class MainActivity : Activity() {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
-        header.addView(pill(if (GrabEngine.wifiOnly) "Wi-Fi only: On" else "Wi-Fi only: Off", false) {
-            GrabEngine.updateWifiOnly(!GrabEngine.wifiOnly)
-            toast(if (GrabEngine.wifiOnly) "Downloads wait for Wi-Fi" else "Downloads use any connection")
-            buildUi(); render()
-        })
-        header.addView(pill(if (glass) "Liquid Glass" else "Classic", false) {
-            glass = !glass
-            getSharedPreferences("grab", MODE_PRIVATE).edit().putBoolean("glass", glass).apply()
-            buildUi(); render()
+        header.addView(pill("Settings", false) { showSettings() }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         })
         column.addView(header)
 
@@ -351,6 +345,110 @@ class MainActivity : Activity() {
             .setNegativeButton("Keep", null).show()
     }
 
+    // ---------- Settings + update check ----------
+    private fun prefs() = getSharedPreferences("grab", MODE_PRIVATE)
+    private fun appVersion(): String = runCatching {
+        packageManager.getPackageInfo(packageName, 0).versionName
+    }.getOrNull() ?: "1.2"
+
+    private fun showSettings() {
+        val auto = prefs().getBoolean("autoUpdateCheck", false)
+        val hasToken = !prefs().getString("githubToken", null).isNullOrBlank()
+        val items = arrayOf(
+            "Wi-Fi only: " + if (GrabEngine.wifiOnly) "On" else "Off",
+            "Theme: " + if (glass) "Liquid Glass" else "Classic",
+            "Auto update check: " + if (auto) "On" else "Off",
+            "Check for updates now",
+            if (hasToken) "GitHub token: saved (tap to change/clear)"
+            else "GitHub token: none (private repo check needs one)",
+            "Grab ${appVersion()} — downloads save to Download/Grab"
+        )
+        AlertDialog.Builder(this).setTitle("Settings")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        GrabEngine.updateWifiOnly(!GrabEngine.wifiOnly)
+                        toast(if (GrabEngine.wifiOnly) "Downloads wait for Wi-Fi"
+                              else "Downloads use any connection")
+                        showSettings()
+                    }
+                    1 -> {
+                        glass = !glass
+                        prefs().edit().putBoolean("glass", glass).apply()
+                        buildUi(); render()
+                    }
+                    2 -> {
+                        prefs().edit().putBoolean("autoUpdateCheck", !auto).apply()
+                        toast(if (!auto) "Grab checks for updates on launch"
+                              else "Auto update check off")
+                        showSettings()
+                    }
+                    3 -> checkUpdates(manual = true)
+                    4 -> editToken()
+                    5 -> toast("Grab ${appVersion()} by HIZVOICE")
+                }
+            }
+            .setNegativeButton("Close", null).show()
+    }
+
+    private fun editToken() {
+        val field = EditText(this).apply {
+            hint = "Fine-grained read-only GitHub token"
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(prefs().getString("githubToken", "") ?: "")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("GitHub token (optional)")
+            .setMessage("Grab's repo is private, so update check cannot see " +
+                "releases without a token. A fine-grained token with read-only " +
+                "Contents access to HIZVOICE/Grab is enough. It stays on this " +
+                "phone and is only sent to api.github.com.")
+            .setView(field)
+            .setPositiveButton("Save") { _, _ ->
+                val v = field.text.toString().trim()
+                prefs().edit().putString("githubToken", v.ifBlank { null }).apply()
+                toast(if (v.isBlank()) "Token cleared" else "Token saved")
+            }
+            .setNeutralButton("Clear") { _, _ ->
+                prefs().edit().remove("githubToken").apply()
+                toast("Token cleared")
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun maybeAutoUpdateCheck() {
+        if (prefs().getBoolean("autoUpdateCheck", false)) checkUpdates(manual = false)
+    }
+
+    private fun checkUpdates(manual: Boolean) {
+        if (manual) setStatus("Checking for updates…")
+        thread {
+            val result = UpdateCheck.check(
+                appVersion(), prefs().getString("githubToken", null))
+            ui.post {
+                if (manual) {
+                    setStatus(null)
+                    val dlg = AlertDialog.Builder(this)
+                        .setTitle("Updates")
+                        .setMessage(result.message)
+                        .setNegativeButton("Close", null)
+                    if (result.kind == UpdateKind.UPDATE_AVAILABLE && result.url != null)
+                        dlg.setPositiveButton("Open release") { _, _ ->
+                            runCatching {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(result.url)))
+                            }.onFailure { toast("Could not open the release page") }
+                        }
+                    dlg.show()
+                } else if (result.kind == UpdateKind.UPDATE_AVAILABLE) {
+                    // Auto check stays silent unless there is news:
+                    // no private-repo nag on every launch.
+                    setStatus(result.message + " — Settings, Check for updates now")
+                }
+            }
+        }
+    }
+
     // ---------- Actions ----------
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
 
@@ -422,7 +520,16 @@ class MainActivity : Activity() {
                 setStatus("Fetching .torrent file…")
                 thread {
                     try {
-                        val bytes = java.net.URL(url).openStream().use { it.readBytes() }
+                        val conn = (java.net.URL(url).openConnection()
+                            as java.net.HttpURLConnection).apply {
+                            connectTimeout = 15000; readTimeout = 30000
+                            instanceFollowRedirects = true
+                            StreamHeaders.default().copy(
+                                accept = "application/x-bittorrent,*/*").applyTo(this)
+                        }
+                        if (conn.responseCode !in 200..299)
+                            throw IllegalStateException("Server refused (HTTP ${conn.responseCode})")
+                        val bytes = conn.inputStream.use { it.readBytes() }
                         val t = GrabEngine.enqueueTorrentFile(bytes, url)
                         setStatus("Torrent added: ${t.title}")
                         ui.post { render() }
@@ -459,7 +566,11 @@ class MainActivity : Activity() {
                         .setItems(labels) { _, which ->
                             val opt = result.options[which]
                             GrabEngine.enqueueHttp(opt.url, result.title,
-                                DownloadNaming.fileName(result.title, opt.ext))
+                                DownloadNaming.fileName(result.title, opt.ext),
+                                headers = opt.headers,
+                                sourceUrl = result.sourceUrl.ifBlank { url },
+                                optionLabel = opt.label,
+                                audioOnly = opt.audioOnly)
                             setStatus("Downloading: ${opt.label}")
                             render()
                         }

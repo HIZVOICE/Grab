@@ -14,6 +14,12 @@ Kotlin only — no Compose, no AndroidX, no ads, no trackers.
 - Downloads land in `Download/Grab` via MediaStore, so they show in
   Recent; correct filename + extension always (MIME + magic bytes)
 - History with Open / Open in Files / SHA-256
+- Extracted streams carry the page UA/Referer/cookies/Accept to
+  every download path (segmented/resume/retry); a refused expired
+  stream refreshes itself from the page link once
+- Settings: Wi-Fi only, theme, update check (repo is private, so
+  the check needs an optional read-only GitHub token; without one
+  it says so instead of claiming up-to-date) + auto-check toggle
 - Classic + Liquid Glass themes, word pills, thumb-bottom actions,
   non-blocking progress circle
 - minSdk 26 (Android 8+), targetSdk 35

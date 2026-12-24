@@ -213,7 +213,7 @@ object Trackers {
             "&port=$port&uploaded=0&downloaded=$downloaded&left=$left&compact=1&event=started&numwant=50"
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10000; readTimeout = 15000
-            setRequestProperty("User-Agent", "Grab/1.0")
+            setRequestProperty("User-Agent", "Grab/1.2")
         }
         val data = conn.inputStream.use { it.readBytes() }
         val root = Bencode.parse(data) as BDict

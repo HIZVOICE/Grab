@@ -1,12 +1,119 @@
 package com.hizvoice.grab
 
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Base64
+import java.util.zip.GZIPInputStream
 
-/** One downloadable stream found on a page link. */
-data class ExtractOption(val label: String, val url: String, val ext: String, val audioOnly: Boolean = false)
-data class ExtractResult(val title: String, val options: List<ExtractOption>)
+/**
+ * Headers captured while extracting a stream, carried to EVERY
+ * download path (probe, each segment, pause/resume, retry, quality
+ * and audio picks). Phone bug behind V1.2: TikTok page fetch sent a
+ * browser UA but the extracted CDN URL was then downloaded with
+ * different/no Referer, cookies or Accept, so the CDN answered
+ * HTTP 403; the page itself sometimes answered HTTP 400 to a bare
+ * request. The stream must be fetched as the same "browser" that
+ * read the page.
+ */
+data class StreamHeaders(
+    val userAgent: String = MOBILE_UA,
+    val referer: String? = null,
+    val cookie: String? = null,
+    val accept: String? = "*/*",
+    val acceptLanguage: String? = "en-US,en;q=0.9",
+    val origin: String? = null
+) {
+    fun applyTo(conn: HttpURLConnection) {
+        if (userAgent.isNotBlank()) conn.setRequestProperty("User-Agent", userAgent)
+        referer?.takeIf { it.isNotBlank() }?.let { conn.setRequestProperty("Referer", it) }
+        cookie?.takeIf { it.isNotBlank() }?.let { conn.setRequestProperty("Cookie", it) }
+        accept?.takeIf { it.isNotBlank() }?.let { conn.setRequestProperty("Accept", it) }
+        acceptLanguage?.takeIf { it.isNotBlank() }
+            ?.let { conn.setRequestProperty("Accept-Language", it) }
+        origin?.takeIf { it.isNotBlank() }?.let { conn.setRequestProperty("Origin", it) }
+    }
+
+    /** Merge Set-Cookie response headers into the jar (new wins). */
+    fun withSetCookies(setCookies: List<String>): StreamHeaders {
+        if (setCookies.isEmpty()) return this
+        val jar = LinkedHashMap<String, String>()
+        cookie?.split(';')?.forEach { part ->
+            val kv = part.trim().split('=', limit = 2)
+            if (kv.size == 2 && kv[0].isNotBlank()) jar[kv[0]] = kv[1]
+        }
+        for (sc in setCookies) {
+            val first = sc.substringBefore(';').trim()
+            val kv = first.split('=', limit = 2)
+            if (kv.size != 2 || kv[0].isBlank()) continue
+            if (kv[1].isBlank()) jar.remove(kv[0]) else jar[kv[0]] = kv[1]
+        }
+        var merged = jar.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        if (merged.length > 8000) merged = merged.take(8000).substringBeforeLast(';')
+        return copy(cookie = merged.ifBlank { null })
+    }
+
+    fun withResponseCookies(conn: HttpURLConnection): StreamHeaders {
+        val all = mutableListOf<String>()
+        conn.headerFields.forEach { (k, v) ->
+            if (k != null && k.equals("Set-Cookie", ignoreCase = true)) all += v
+        }
+        return withSetCookies(all)
+    }
+
+    /** Headers for the stream itself: page is the Referer, Accept opens up. */
+    fun forStream(finalPageUrl: String): StreamHeaders =
+        copy(referer = finalPageUrl, accept = "*/*")
+
+    /** Opaque persistence form (survives pause / app restart / retry). */
+    fun encode(): String {
+        val enc = Base64.getUrlEncoder().withoutPadding()
+        return listOf(userAgent, referer ?: "", cookie ?: "", accept ?: "",
+            acceptLanguage ?: "", origin ?: "")
+            .joinToString(".") { enc.encodeToString(it.toByteArray(Charsets.UTF_8)) }
+    }
+
+    companion object {
+        const val MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+        const val DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        const val PAGE_ACCEPT =
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+
+        fun default(): StreamHeaders = StreamHeaders()
+
+        fun decode(raw: String?): StreamHeaders? {
+            if (raw.isNullOrBlank()) return null
+            return runCatching {
+                val dec = Base64.getUrlDecoder()
+                val parts = raw.split('.')
+                fun field(i: Int): String? = parts.getOrNull(i)
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { String(dec.decode(it), Charsets.UTF_8) }
+                    ?.ifBlank { null }
+                StreamHeaders(
+                    userAgent = field(0) ?: MOBILE_UA,
+                    referer = field(1), cookie = field(2),
+                    accept = field(3) ?: "*/*",
+                    acceptLanguage = field(4), origin = field(5)
+                )
+            }.getOrNull()
+        }
+    }
+}
+
+/** One downloadable stream found on a page link, with its headers. */
+data class ExtractOption(
+    val label: String, val url: String, val ext: String,
+    val audioOnly: Boolean = false,
+    val headers: StreamHeaders = StreamHeaders.default()
+)
+data class ExtractResult(
+    val title: String, val options: List<ExtractOption>,
+    val sourceUrl: String = ""
+)
 
 /**
  * Grab page-link extractor (reused from Files V1.5.27 work) (yt-dlp style, own code, no extra
@@ -16,6 +123,11 @@ data class ExtractResult(val title: String, val options: List<ExtractOption>)
  * generic pages via og:/twitter: meta + embedded JSON stream URLs.
  * Public posts only: login walls, private posts and DRM fail with a
  * plain message. Direct file links never come here.
+ *
+ * V1.2: every option carries the exact UA / Referer / cookies /
+ * Accept-Language that read the page, and page fetch retries the
+ * TikTok HTTP 400 with alternate UA, seeded root cookies and a
+ * query-stripped URL before giving up.
  */
 object LinkExtractor {
     private val pageHosts = listOf(
@@ -25,26 +137,36 @@ object LinkExtractor {
     )
     fun isPageLink(url: String): Boolean {
         val host = runCatching { URL(url).host.lowercase() }.getOrNull() ?: return false
-        if (pageHosts.any { host == it || host.endsWith(".$it") }) return true
-        val path = url.substringBefore('?').lowercase()
-        val fileExt = listOf(".mp4",".mkv",".webm",".mp3",".m4a",".apk",".zip",".pdf",".jpg",".png",".gif",".mov",".avi",".flac",".ogg",".wav",".7z",".rar",".tar",".gz",".iso",".img")
-        return false && !fileExt.any { path.endsWith(it) }
+        return pageHosts.any { host == it || host.endsWith(".$it") }
     }
     fun extract(url: String): ExtractResult {
         val host = URL(url).host.lowercase()
         return if (host.contains("youtube") || host.contains("youtu.be")) youtube(url) else generic(url)
     }
+
     private fun youtube(url: String): ExtractResult {
         val id = Regex("""(?:v=|youtu\.be/|shorts/|embed/|live/)([A-Za-z0-9_-]{6,})""").find(url)?.groupValues?.get(1)
             ?: throw IllegalStateException("Could not find the video id in that YouTube link")
+        val ua = "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip"
         val body = JSONObject().put("videoId", id).put("context", JSONObject().put("client",
             JSONObject().put("clientName", "ANDROID").put("clientVersion", "19.09.37").put("androidSdkVersion", 30)))
         val conn = (URL("https://www.youtube.com/youtubei/v1/player").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"; doOutput = true; connectTimeout = 15000; readTimeout = 20000
             setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("User-Agent", "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip")
+            setRequestProperty("User-Agent", ua)
+            setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            setRequestProperty("Origin", "https://www.youtube.com")
+            setRequestProperty("Referer", url)
         }
         conn.outputStream.use { it.write(body.toString().toByteArray()) }
+        val code = conn.responseCode
+        if (code !in 200..299) throw IllegalStateException(
+            "YouTube refused the stream request (HTTP $code) — login/age/DRM protected?")
+        // Same browser identity for googlevideo: UA + cookies + Referer.
+        val headers = StreamHeaders(
+            userAgent = ua, referer = url, accept = "*/*",
+            origin = "https://www.youtube.com"
+        ).withResponseCookies(conn)
         val json = JSONObject(conn.inputStream.bufferedReader().readText())
         val title = json.optJSONObject("videoDetails")?.optString("title")?.ifBlank { null } ?: "YouTube video"
         val sd = json.optJSONObject("streamingData") ?: throw IllegalStateException(
@@ -55,7 +177,7 @@ object LinkExtractor {
         if (muxed != null) for (i in 0 until muxed.length()) {
             val f = muxed.getJSONObject(i); val u = unescape(f.optString("url")); if (u.isBlank()) continue
             val mime = f.optString("mimeType"); val ext = DownloadNaming.extFromMime(mime) ?: "mp4"
-            opts += ExtractOption("Video ${f.optString("qualityLabel").ifBlank { f.optInt("height").toString() + "p" }}", u, ext)
+            opts += ExtractOption("Video ${f.optString("qualityLabel").ifBlank { f.optInt("height").toString() + "p" }}", u, ext, headers = headers)
         }
         val adaptive = sd.optJSONArray("adaptiveFormats")
         var bestAudio: ExtractOption? = null; var bestBitrate = -1
@@ -64,58 +186,166 @@ object LinkExtractor {
             val mime = f.optString("mimeType")
             if (mime.startsWith("audio") && f.optInt("bitrate") > bestBitrate) {
                 bestBitrate = f.optInt("bitrate")
-                bestAudio = ExtractOption("Audio only", u, DownloadNaming.extFromMime(mime) ?: "m4a", true)
+                bestAudio = ExtractOption("Audio only", u, DownloadNaming.extFromMime(mime) ?: "m4a", true, headers)
             }
         }
         bestAudio?.let { opts += it }
         if (opts.isEmpty()) throw IllegalStateException("No downloadable streams found (protected video?)")
-        return ExtractResult(title, opts.distinctBy { it.label })
+        return ExtractResult(title, opts.distinctBy { it.label }, url)
     }
+
+    private class PageHttpException(val code: Int) : IOException("HTTP $code")
+    private data class PageFetch(val html: String, val finalUrl: String, val headers: StreamHeaders)
+    private data class Attempt(val userAgent: String, val seedCookies: Boolean, val stripQuery: Boolean)
+
     private fun generic(url: String): ExtractResult {
-        var current = url; var html = ""
-        repeat(6) {
+        val host = URL(url).host.lowercase()
+        val isTikTok = host == "tiktok.com" || host.endsWith(".tiktok.com")
+        val attempts = mutableListOf(
+            Attempt(StreamHeaders.MOBILE_UA, seedCookies = false, stripQuery = false),
+            Attempt(StreamHeaders.DESKTOP_UA, seedCookies = false, stripQuery = false),
+            Attempt(StreamHeaders.MOBILE_UA, seedCookies = true, stripQuery = false),
+            Attempt(StreamHeaders.DESKTOP_UA, seedCookies = true, stripQuery = false)
+        )
+        if (isTikTok && url.contains('?'))
+            attempts += Attempt(StreamHeaders.MOBILE_UA, seedCookies = true, stripQuery = true)
+
+        var lastError: Exception? = null
+        var sawEmptyPage = false
+        for (attempt in attempts) {
+            val target = if (attempt.stripQuery) url.substringBefore('?') else url
+            try {
+                val page = fetchPage(target, attempt)
+                val (title, opts) = parsePage(page)
+                if (opts.isNotEmpty()) return ExtractResult(title, opts, url)
+                // 200 but no streams = bot/captcha wall page; another
+                // identity may get the real page, so keep trying.
+                sawEmptyPage = true
+            } catch (e: PageHttpException) {
+                lastError = e
+                // TikTok answers bare requests with 400; 401/403/429
+                // and 5xx are also worth another identity. A real
+                // 404/410 will not heal by retrying.
+                if (e.code !in setOf(400, 401, 403, 408, 429, 500, 502, 503, 504)) break
+            } catch (e: IOException) {
+                lastError = e
+            }
+        }
+        if (sawEmptyPage) throw IllegalStateException(
+            "No video found on that page — it may need login, be private, or use DRM streaming")
+        val code = (lastError as? PageHttpException)?.code
+        throw IllegalStateException(
+            if (code != null) "Page refused access (HTTP $code) after retries — login/private post, or the site is blocking this connection"
+            else "Could not read that page: ${lastError?.message ?: "network error"}")
+    }
+
+    /** Fetch a page like a browser: full headers, cookie jar across
+     *  redirects, gzip, optional root-cookie seeding (TikTok 400). */
+    private fun fetchPage(url: String, attempt: Attempt): PageFetch {
+        var headers = StreamHeaders(
+            userAgent = attempt.userAgent, accept = StreamHeaders.PAGE_ACCEPT)
+        val origin = runCatching {
+            val u = URL(url); "${u.protocol}://${u.host}"
+        }.getOrDefault(url)
+        if (attempt.seedCookies) {
+            // Visit the site root first so the page request carries
+            // the cookies a real browser would already hold.
+            runCatching {
+                val seed = (URL("$origin/").openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 12000; readTimeout = 15000
+                    instanceFollowRedirects = false
+                    headers.applyTo(this)
+                    setRequestProperty("Accept-Encoding", "gzip")
+                    setRequestProperty("Upgrade-Insecure-Requests", "1")
+                }
+                seed.responseCode
+                headers = headers.withResponseCookies(seed)
+                seed.disconnect()
+            }
+        }
+        var current = url
+        var referer = "$origin/"
+        repeat(8) {
             val conn = (URL(current).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15000; readTimeout = 20000; instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36")
-                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                connectTimeout = 15000; readTimeout = 20000
+                instanceFollowRedirects = false
+                headers.copy(referer = referer).applyTo(this)
+                setRequestProperty("Accept-Encoding", "gzip")
+                setRequestProperty("Upgrade-Insecure-Requests", "1")
+                setRequestProperty("Sec-Fetch-Dest", "document")
+                setRequestProperty("Sec-Fetch-Mode", "navigate")
+                setRequestProperty("Sec-Fetch-Site", "none")
+                setRequestProperty("Sec-Fetch-User", "?1")
             }
             val code = conn.responseCode
-            if (code in 301..308) { val loc = conn.getHeaderField("Location"); conn.disconnect()
-                if (loc.isNullOrBlank()) throw IllegalStateException("Page redirect failed (HTTP $code)")
-                current = URL(URL(current), loc).toString(); return@repeat }
-            if (code != 200) throw IllegalStateException("Page refused access (HTTP $code) — login/private post?")
-            html = conn.inputStream.bufferedReader().use { it.readText().take(4_000_000) }
-            return@repeat
+            headers = headers.withResponseCookies(conn)
+            if (code in 301..308) {
+                val loc = conn.getHeaderField("Location"); conn.disconnect()
+                if (loc.isNullOrBlank()) throw PageHttpException(code)
+                referer = current
+                current = URL(URL(current), loc).toString()
+                return@repeat
+            }
+            if (code != 200) { conn.disconnect(); throw PageHttpException(code) }
+            val raw = if (conn.contentEncoding?.contains("gzip", ignoreCase = true) == true)
+                GZIPInputStream(conn.inputStream) else conn.inputStream
+            val html = raw.use { input ->
+                val buf = ByteArray(64 * 1024)
+                val out = java.io.ByteArrayOutputStream()
+                while (out.size() < 6_000_000) {
+                    val n = input.read(buf); if (n < 0) break
+                    out.write(buf, 0, n)
+                }
+                String(out.toByteArray(), Charsets.UTF_8)
+            }
+            conn.disconnect()
+            return PageFetch(html, current, headers)
         }
+        throw IllegalStateException("Page redirect loop — link may have expired")
+    }
+
+    private fun parsePage(page: PageFetch): Pair<String, List<ExtractOption>> {
+        val html = page.html
         val title = meta(html, "og:title") ?: meta(html, "twitter:title")
             ?: Regex("""<title[^>]*>(.*?)</title>""", RegexOption.DOT_MATCHES_ALL).find(html)?.groupValues?.get(1)?.trim()
             ?: "Download"
-        val urls = LinkedHashSet<String>()
-        listOf("og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream", "og:audio").forEach { p ->
-            meta(html, p)?.let { urls += it }
-        }
-        // Embedded JSON stream fields (TikTok playAddr, FB/IG video_versions, X variants)
-        // No-watermark first: TikTok playAddr is the clean stream,
-        // downloadAddr carries the watermark. Order = preference.
-        listOf("playAddr", "play_url", "browser_native_hd_url", "video_url",
-            "contentUrl", "browser_native_sd_url", "downloadAddr").forEach { field ->
+        // Priority buckets: no-watermark stream first. TikTok
+        // playAddr is the clean stream, downloadAddr is watermarked;
+        // og:video used to jump the queue and could be either.
+        val buckets = List(4) { mutableListOf<String>() }
+        listOf("playAddr", "play_addr", "play_url", "browser_native_hd_url").forEach { field ->
             Regex(""""$field"\s*:\s*"([^"]+)"""")
-                .findAll(html).forEach { urls += unescape(it.groupValues[1]) }
+                .findAll(html).forEach { buckets[0] += unescape(it.groupValues[1]) }
+        }
+        Regex(""""UrlList"\s*:\s*\[\s*"([^"]+)"""")
+            .findAll(html).forEach { buckets[0] += unescape(it.groupValues[1]) }
+        listOf("og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream", "og:audio")
+            .forEach { p -> meta(html, p)?.let { buckets[1] += it } }
+        listOf("contentUrl", "video_url").forEach { field ->
+            Regex(""""$field"\s*:\s*"([^"]+)"""")
+                .findAll(html).forEach { buckets[1] += unescape(it.groupValues[1]) }
+        }
+        listOf("browser_native_sd_url", "downloadAddr", "download_addr").forEach { field ->
+            Regex(""""$field"\s*:\s*"([^"]+)"""")
+                .findAll(html).forEach { buckets[2] += unescape(it.groupValues[1]) }
         }
         // Search raw + decoded page: TikTok embeds URLs as
         // https:\u002F\u002Fhost\u002F... which the raw regex misses.
-        listOf(html, unescape(html)).forEach { page ->
-            Regex("""https?:\\?/\\?/[^"'\\ ]+\.(?:mp4|m3u8)(?:\?[^"'\\ ]*)?""").findAll(page).take(20)
-                .forEach { urls += unescape(it.value) }
+        listOf(html, unescape(html)).forEach { text ->
+            Regex("""https?:\\?/\\?/[^"'\\ ]+\.(?:mp4|m3u8)(?:\?[^"'\\ ]*)?""").findAll(text).take(20)
+                .forEach { buckets[3] += unescape(it.value) }
         }
-        val opts = urls.map { it.trim() }.filter { it.startsWith("http") && !it.contains(".m3u8") }
+        val streamHeaders = page.headers.forStream(page.finalUrl)
+        val opts = buckets.flatten().map { it.trim() }
+            .filter { it.startsWith("http") && !it.contains(".m3u8") }
             .distinct().take(6).mapIndexed { i, u ->
-                ExtractOption(if (i == 0) "Video (best / no watermark if exposed)" else "Video option ${i + 1}", u, "mp4")
+                ExtractOption(
+                    if (i == 0) "Video (best / no watermark if exposed)" else "Video option ${i + 1}",
+                    u, "mp4", headers = streamHeaders)
             }
-        if (opts.isEmpty()) throw IllegalStateException(
-            "No video found on that page — it may need login, be private, or use DRM streaming")
-        return ExtractResult(unescape(title), opts)
+        return unescape(title) to opts
     }
+
     private fun meta(html: String, prop: String): String? {
         val patterns = listOf(
             Regex("""<meta[^>]+(?:property|name)=["']${Regex.escape(prop)}["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),

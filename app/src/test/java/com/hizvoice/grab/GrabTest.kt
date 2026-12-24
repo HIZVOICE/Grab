@@ -76,4 +76,65 @@ class GrabTest {
         assertTrue(LinkExtractor.isPageLink("https://www.tiktok.com/@x/video/123"))
         assertTrue(LinkExtractor.isPageLink("https://youtu.be/abc12345678"))
     }
+
+    @Test fun streamHeadersCarryToConnection() {
+        // V1.2 phone bug: extracted TikTok CDN URL downloaded without
+        // the page identity -> HTTP 403. Every field must land on the
+        // actual connection (probe/segment/resume all use applyTo).
+        val h = StreamHeaders(
+            userAgent = StreamHeaders.MOBILE_UA,
+            referer = "https://www.tiktok.com/@x/video/123",
+            cookie = "ttwid=abc; msToken=xyz",
+            accept = "*/*",
+            acceptLanguage = "en-US,en;q=0.9",
+            origin = "https://www.tiktok.com")
+        val conn = java.net.URL("https://v16-webapp-prime.tiktok.com/video.mp4")
+            .openConnection() as java.net.HttpURLConnection
+        h.applyTo(conn)
+        assertEquals(StreamHeaders.MOBILE_UA, conn.getRequestProperty("User-Agent"))
+        assertEquals("https://www.tiktok.com/@x/video/123",
+            conn.getRequestProperty("Referer"))
+        assertEquals("ttwid=abc; msToken=xyz", conn.getRequestProperty("Cookie"))
+        assertEquals("*/*", conn.getRequestProperty("Accept"))
+        assertEquals("en-US,en;q=0.9", conn.getRequestProperty("Accept-Language"))
+        conn.disconnect()
+    }
+
+    @Test fun cookieJarMergeAndPersist() {
+        var h = StreamHeaders(cookie = "a=1; b=2")
+        h = h.withSetCookies(listOf(
+            "b=3; Path=/; HttpOnly", "c=4; Domain=.tiktok.com", "a=; Max-Age=0"))
+        assertEquals("b=3; c=4", h.cookie)
+        // encode/decode = pause/resume/app-restart persistence
+        val restored = StreamHeaders.decode(h.copy(
+            referer = "https://www.tiktok.com/@x/video/123").encode())
+        assertEquals("b=3; c=4", restored?.cookie)
+        assertEquals("https://www.tiktok.com/@x/video/123", restored?.referer)
+        assertEquals(StreamHeaders.MOBILE_UA, restored?.userAgent)
+        assertEquals(null, StreamHeaders.decode(""))
+        assertEquals(null, StreamHeaders.decode("not-base64!!"))
+    }
+
+    @Test fun forStreamSetsPageReferer() {
+        val page = StreamHeaders(accept = StreamHeaders.PAGE_ACCEPT, cookie = "x=1")
+        val stream = page.forStream("https://www.tiktok.com/@x/video/123")
+        assertEquals("https://www.tiktok.com/@x/video/123", stream.referer)
+        assertEquals("*/*", stream.accept)
+        assertEquals("x=1", stream.cookie)
+        assertEquals(page.userAgent, stream.userAgent)
+    }
+
+    @Test fun updateVersionCompare() {
+        assertTrue(UpdateCheck.compareVersions("1.10", "1.9") > 0)
+        assertTrue(UpdateCheck.compareVersions("v1.2", "1.2.0") == 0)
+        assertTrue(UpdateCheck.compareVersions("1.1", "1.2") < 0)
+        val body = """{"tag_name":"v1.3","html_url":"https://github.com/HIZVOICE/Grab/releases/tag/v1.3"}"""
+        val r = UpdateCheck.evaluate(body, "1.2")
+        assertEquals(UpdateKind.UPDATE_AVAILABLE, r.kind)
+        assertTrue(r.url!!.endsWith("/v1.3"))
+        assertEquals(UpdateKind.UP_TO_DATE, UpdateCheck.evaluate(body, "1.3").kind)
+        // Private repo without token must never read as up-to-date
+        assertTrue(UpdateCheck.PRIVATE_MESSAGE.contains("private"))
+        assertTrue(UpdateCheck.PRIVATE_MESSAGE.contains("does not mean you are up to date"))
+    }
 }
