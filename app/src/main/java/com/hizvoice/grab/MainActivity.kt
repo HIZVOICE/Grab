@@ -481,7 +481,7 @@ class MainActivity : Activity() {
     private fun prefs() = getSharedPreferences("grab", MODE_PRIVATE)
     private fun appVersion(): String = runCatching {
         packageManager.getPackageInfo(packageName, 0).versionName
-    }.getOrNull() ?: "1.4"
+    }.getOrNull() ?: "1.5"
 
     private fun showSettings() {
         pillSheet("Settings",

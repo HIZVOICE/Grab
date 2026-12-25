@@ -32,6 +32,28 @@ import java.util.concurrent.atomic.AtomicLong
 enum class TaskState { QUEUED, RUNNING, PAUSED, DONE, FAILED, CANCELLED }
 enum class TaskKind { HTTP, TORRENT, MAGNET }
 
+/**
+ * V1.5 ranged-download hygiene. Every HTTP Range request is
+ * capped at 4 MiB: googlevideo throttles/refuses long or
+ * no-range reads (proven 2026-12-25: no-range GET 86 s vs
+ * 3.3 s ranged on the same stream), and yt-dlp likewise
+ * downloads in bounded chunks. A finished chunk inside a
+ * segment just loops to the next chunk — it is not a retry
+ * and not a dropped connection.
+ */
+object DownloadChunks {
+    const val MAX_BYTES: Long = 4L * 1024 * 1024
+
+    /** Inclusive Range end for a chunk starting at [pos],
+     *  never past the segment's exclusive end. */
+    fun endInclusive(pos: Long, segEndExclusive: Long): Long =
+        minOf(segEndExclusive - 1, pos + MAX_BYTES - 1)
+
+    /** Refusals a fresh extraction can heal (expired/capped
+     *  signed URL): 401/403/410. */
+    fun isRefusal(code: Int): Boolean = code in setOf(401, 403, 410)
+}
+
 class GrabTask(
     val id: String,
     val kind: TaskKind,
@@ -313,7 +335,28 @@ object GrabEngine {
         }
         threads.forEach { it.join() }
         if (t.cancelled.get()) throw InterruptedException("Cancelled")
-        if (errors.isNotEmpty()) throw errors.first()
+        if (errors.isNotEmpty()) {
+            // V1.5 segment-refusal auto-heal. The probe above
+            // (bytes=0-0) SUCCEEDS on a PO-token-capped YouTube
+            // URL — only ranges past 1 MiB 403 — so probe-time
+            // refresh never fired and old failed tasks looped
+            // 403 on every Resume. If a segment was refused
+            // (401/403/410) and the task still knows its page
+            // link, re-extract once for fresh URLs and restart
+            // via the existing StreamRefreshedException path.
+            // allowRefresh is switched off for that restart
+            // (runHttp), so this can never refresh-loop; if the
+            // refresh itself fails, the original refusal stands.
+            val refusal = errors.filterIsInstance<HttpRefusalException>()
+                .firstOrNull()
+            if (refusal != null && allowRefresh && !refreshed &&
+                !t.paused.get() && t.sourceUrl != null &&
+                refreshStream(t)) {
+                refreshed = true
+                throw StreamRefreshedException()
+            }
+            throw errors.first()
+        }
         if (!t.paused.get() && total > 0 && counter.get() < total)
             throw IllegalStateException("Incomplete $label download (${counter.get()}/$total bytes)")
         return PartResult(total, pr?.mime, pr?.dispositionName)
@@ -323,20 +366,29 @@ object GrabEngine {
 
     private class StreamRefreshedException : Exception()
 
+    /** A segment's stream URL was refused (401/403/410) — typed
+     *  so downloadPart can tell a healable refusal (re-extract
+     *  from the page link) from a generic failure. */
+    private class HttpRefusalException(val code: Int, message: String) :
+        Exception(message)
+
     private fun segCountFor(total: Long, rangesHint: Boolean = true): Int =
         if (rangesHint && total > 2_000_000) 4 else 1
 
     private fun runHttp(t: GrabTask) {
         // A refused extracted stream re-extracts once (fresh signed
-        // URLs for BOTH parts) and restarts cleanly.
+        // URLs for BOTH parts) and restarts cleanly. The restart
+        // runs with allowRefresh=false: one refresh per run, so a
+        // stream that still refuses after refreshing fails plainly
+        // instead of refresh-looping.
         try {
-            runHttpInner(t)
+            runHttpInner(t, allowRefresh = true)
         } catch (e: StreamRefreshedException) {
-            runHttpInner(t)
+            runHttpInner(t, allowRefresh = false)
         }
     }
 
-    private fun runHttpInner(t: GrabTask) {
+    private fun runHttpInner(t: GrabTask, allowRefresh: Boolean) {
         val part = partFile(t)
         val companion = t.companionUrl
         if (companion == null) {
@@ -351,7 +403,7 @@ object GrabEngine {
                 if (total0 > 0) t.total = total0
             }
             val res = downloadPart(t, t.url, part, t.segments,
-                t.segmentCount, t.total, 0, allowRefresh = true, label = "video")
+                t.segmentCount, t.total, 0, allowRefresh = allowRefresh, label = "video")
             val total = res.total; val mime = res.mime
             if (res.dispositionName != null && t.fileName.startsWith("download")) {
                 t.fileName = DownloadNaming.sanitizeTitle(
@@ -412,7 +464,7 @@ object GrabEngine {
         if (!videoDone) {
             t.status = "Downloading video"; notifyUi()
             val res = downloadPart(t, t.url, part, t.segments,
-                t.segmentCount, videoTotal, 0, allowRefresh = true, label = "video")
+                t.segmentCount, videoTotal, 0, allowRefresh = allowRefresh, label = "video")
             if (res.total > 0) {
                 t.videoTotal = res.total
                 if (t.companionTotal > 0) t.total = res.total + t.companionTotal
@@ -426,7 +478,7 @@ object GrabEngine {
             t.status = "Downloading audio"; notifyUi()
             val res = downloadPart(t, companion, audioPart, t.companionSegments,
                 t.companionSegmentCount, audioTotal, t.videoTotal,
-                allowRefresh = true, label = "audio")
+                allowRefresh = allowRefresh, label = "audio")
             if (res.total > 0) {
                 t.companionTotal = res.total
                 t.total = t.videoTotal + res.total
@@ -555,24 +607,65 @@ object GrabEngine {
         while (true) {
             if (t.cancelled.get() || t.paused.get()) return
             try {
+                // V1.5: cap every Range request at 4 MiB
+                // (DownloadChunks). A segment bigger than the cap
+                // is fetched as sequential chunks; finishing a
+                // chunk loops below without counting as a retry.
+                // Unknown total + single stream + resume offset
+                // still ranges, capped the same way. No-range is
+                // only for a fresh single stream the server would
+                // not range (ranges=false): there is nothing to
+                // chunk with if the server ignores Range anyway.
+                val chunkEnd = when {
+                    ranges && total > 0 ->
+                        DownloadChunks.endInclusive(pos, segEnd) + 1
+                    pos > 0 && segCount == 1 ->
+                        if (total > 0) DownloadChunks.endInclusive(pos, segEnd) + 1
+                        else pos + DownloadChunks.MAX_BYTES
+                    else -> segEnd
+                }
                 val range = when {
-                    ranges && total > 0 -> "bytes=$pos-${segEnd - 1}"
-                    pos > 0 && segCount == 1 -> "bytes=$pos-"
+                    ranges && total > 0 -> "bytes=$pos-${chunkEnd - 1}"
+                    pos > 0 && segCount == 1 -> "bytes=$pos-${chunkEnd - 1}"
                     else -> null
                 }
                 val conn = open(t, url, range)
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     conn.disconnect()
-                    throw IllegalStateException(
-                        "Server refused (HTTP $code)" +
-                        if (code in setOf(401, 403, 410) && t.sourceUrl != null)
-                            " — tap Resume and Grab refreshes the stream from the page link"
-                        else "")
+                    val msg = "Server refused (HTTP $code)" +
+                        if (DownloadChunks.isRefusal(code) && t.sourceUrl != null)
+                            " \u2014 tap Resume and Grab refreshes the stream from the page link"
+                        else ""
+                    // A refused signed URL will not heal by
+                    // retrying it: fail this segment at once so
+                    // downloadPart can re-extract (401/403/410)
+                    // or report plainly, instead of burning the
+                    // retry budget on the same dead URL.
+                    if (DownloadChunks.isRefusal(code))
+                        throw HttpRefusalException(code, msg)
+                    throw IllegalStateException(msg)
                 }
-                if (pos > segStart && code == 200 && segCount == 1) {
-                    // server ignored Range: restart single stream
-                    counter.addAndGet(-segments[seg]); segments[seg] = 0; pos = segStart
+                var readEnd = chunkEnd
+                if (range != null && code == 200) {
+                    // Server ignored Range and is sending from
+                    // byte 0. Single stream: restart from 0 and
+                    // read the whole body (chunk cap cannot apply
+                    // to a server that will not range; capping the
+                    // read would loop re-requesting the same
+                    // ignored range). Multi-segment: writing
+                    // byte-0 data at this segment's offset would
+                    // corrupt the file, so refuse honestly.
+                    if (segCount > 1) {
+                        conn.disconnect()
+                        throw IllegalStateException(
+                            "Server ignored the Range request (HTTP 200) " +
+                            "for segment ${seg + 1} \u2014 cannot download in parts from this link")
+                    }
+                    if (pos > segStart) {
+                        counter.addAndGet(-segments[seg]); segments[seg] = 0; pos = segStart
+                    }
+                    readEnd = segEnd
                 }
                 val raf = RandomAccessFile(part, "rw")
                 raf.seek(pos)
@@ -580,7 +673,7 @@ object GrabEngine {
                     val buf = ByteArray(64 * 1024)
                     while (true) {
                         if (t.cancelled.get() || t.paused.get()) break
-                        val want = if (total > 0) minOf(buf.size.toLong(), segEnd - pos).toInt() else buf.size
+                        val want = minOf(buf.size.toLong(), readEnd - pos).toInt()
                         if (want <= 0) break
                         val n = input.read(buf, 0, want)
                         if (n < 0) break
@@ -594,8 +687,18 @@ object GrabEngine {
                 }
                 raf.close(); conn.disconnect()
                 if (t.cancelled.get() || t.paused.get()) return
-                if (total == 0L || pos >= segEnd) return
+                if (total > 0 && pos >= segEnd) return
+                if (range != null && code == 206 && pos >= chunkEnd) {
+                    // Chunk complete, segment not done: next chunk
+                    // straight away — no retry count, no
+                    // "Connection dropped", fresh retry budget.
+                    attempt = 0
+                    continue
+                }
+                if (total == 0L) return // EOF on an unknown-length stream
                 throw IllegalStateException("Connection dropped")
+            } catch (e: HttpRefusalException) {
+                throw e
             } catch (e: Exception) {
                 if (t.cancelled.get() || t.paused.get()) return
                 attempt++

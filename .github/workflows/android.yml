@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_tag:
-        description: 'Publish GitHub release with this tag (e.g. v1.4); empty = build only'
+        description: 'Publish GitHub release with this tag (e.g. v1.5); empty = build only'
         required: false
         default: ''
 
@@ -46,23 +46,23 @@ jobs:
       - name: Package + verify Grab signing cert
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/Grab-V1.4.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/Grab-V1.4.apk | tee certs.txt
+          cp app/build/outputs/apk/release/app-release.apk dist/Grab-V1.5.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/Grab-V1.5.apk | tee certs.txt
           grep -qi "5de89fd490c8a4708ee4bf7d1e88d10bce4bda9bbdaf6873957badeeb83e89b1" certs.txt || {
             echo "::error::APK is not signed with the Grab key - refusing to publish"; exit 1; }
-          sha256sum dist/Grab-V1.4.apk | tee dist/Grab-V1.4.apk.sha256
+          sha256sum dist/Grab-V1.5.apk | tee dist/Grab-V1.5.apk.sha256
           ls -la dist
       - uses: actions/upload-artifact@v4
         with:
-          name: Grab-V1.4
-          path: dist/Grab-V1.4.apk
+          name: Grab-V1.5
+          path: dist/Grab-V1.5.apk
       - name: Publish release (direct APK only, no zip)
         if: ${{ github.event.inputs.publish_tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ github.event.inputs.publish_tag }}"
-          SHA="$(cut -d' ' -f1 dist/Grab-V1.4.apk.sha256)"
-          NOTES="Grab V1.4 - YouTube fixed: retired InnerTube client replaced with ANDROID 20.10.38 / IOS 20.10.4 / ANDROID_VR 1.65.10 fallback chain, adaptive AVC video + M4A audio paired and merged on-device into one MP4 (Normal qualities with sound, Audio only unchanged), plain-word errors instead of a bare endpoint URL. Grab-key signed, updates over V1.3. SHA-256: $SHA. Not phone-tested yet."
-          gh release create "$TAG" dist/Grab-V1.4.apk --title "Grab $TAG" --notes "$NOTES" \
-            || gh release upload "$TAG" dist/Grab-V1.4.apk --clobber
+          SHA="$(cut -d' ' -f1 dist/Grab-V1.5.apk.sha256)"
+          NOTES="Grab V1.5 - YouTube HTTP 403 mid-download fixed: IOS_PRODUCER client first (TVHTML5 Samsung / VISIONOS fallbacks, ANDROID/IOS last, ANDROID_VR dropped) so stream URLs serve the whole file instead of stopping at 1 MiB, downloads fetched in ranged chunks of at most 4 MiB, and a refused segment now re-extracts fresh stream URLs from the page link once instead of failing - Resume on an old failed YouTube task should heal itself. Grab-key signed, updates over V1.4. SHA-256: $SHA. Not phone-tested yet."
+          gh release create "$TAG" dist/Grab-V1.5.apk --title "Grab $TAG" --notes "$NOTES" \
+            || gh release upload "$TAG" dist/Grab-V1.5.apk --clobber

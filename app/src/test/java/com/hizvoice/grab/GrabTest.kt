@@ -138,14 +138,60 @@ class GrabTest {
             UpdateCheck.evaluate(body, "1.2").kind)
     }
 
-    @Test fun youtubeClientChainNoRetiredClient() {
-        // V1.4: ANDROID 19.09.37 retired (HTTP 400). Chain order
-        // ANDROID -> IOS -> ANDROID_VR, current versions only.
-        assertEquals(listOf("ANDROID", "IOS", "ANDROID_VR"),
+    @Test fun youtubeClientChainProducerFirstNoVr() {
+        // V1.5: V1.4's ANDROID/IOS/ANDROID_VR URLs were capped
+        // at 1 MiB by GVS PO-token enforcement (range past
+        // 1048576 -> HTTP 403, proven 2026-12-25). Producer
+        // first (proven full downloads), no-POT TV/VisionOS
+        // fallbacks, capped ANDROID/IOS last, ANDROID_VR gone.
+        assertEquals(
+            listOf("IOS_PRODUCER", "TVHTML5", "VISIONOS", "ANDROID", "IOS"),
             LinkExtractor.ytClients.map { it.name })
-        assertEquals(listOf("20.10.38", "20.10.4", "1.65.10"),
+        assertEquals(
+            listOf("0.147.945", "5.20260707", "1.02", "21.26.364", "21.26.4"),
             LinkExtractor.ytClients.map { it.version })
+        assertTrue(LinkExtractor.ytClients.none { it.name == "ANDROID_VR" })
         assertTrue(LinkExtractor.ytClients.none { it.version == "19.09.37" })
+        // Producer identity exactly as proven; every client
+        // carries device/os fields + userAgent in its context.
+        val producer = LinkExtractor.ytClients.first()
+        assertEquals("Apple", producer.extra["deviceMake"])
+        assertEquals("iPhone16,2", producer.extra["deviceModel"])
+        assertEquals("iPhone", producer.extra["osName"])
+        assertEquals("18.3.2.22D82", producer.extra["osVersion"])
+        assertEquals(producer.userAgent, producer.extra["userAgent"])
+        for (c in LinkExtractor.ytClients)
+            assertEquals(c.userAgent, c.extra["userAgent"])
+        val tv = LinkExtractor.ytClients[1]
+        assertEquals("Samsung", tv.extra["deviceMake"])
+        assertEquals("UKS9800", tv.extra["deviceModel"])
+        assertEquals("Tizen", tv.extra["osName"])
+        val vision = LinkExtractor.ytClients[2]
+        assertEquals("RealityDevice17,1", vision.extra["deviceModel"])
+        assertEquals("visionOS", vision.extra["osName"])
+        assertEquals("26.5.23O471", vision.extra["osVersion"])
+    }
+
+    @Test fun rangeChunksCappedAt4MiB() {
+        // V1.5: no Range request may exceed 4 MiB, and a chunk
+        // never crosses its segment end.
+        assertEquals(4L * 1024 * 1024, DownloadChunks.MAX_BYTES)
+        // Big segment: chunk is exactly the cap.
+        assertEquals(4L * 1024 * 1024 - 1,
+            DownloadChunks.endInclusive(0, 100L * 1024 * 1024))
+        assertEquals(10L * 1024 * 1024 + 4L * 1024 * 1024 - 1,
+            DownloadChunks.endInclusive(10L * 1024 * 1024, 100L * 1024 * 1024))
+        // Segment end wins near the finish (2,728,647 B audio:
+        // last segment chunk ends at total - 1, not past it).
+        assertEquals(2728646L, DownloadChunks.endInclusive(2046485L, 2728647L))
+        assertEquals(99L, DownloadChunks.endInclusive(0, 100L))
+        // Healable refusals only.
+        assertTrue(DownloadChunks.isRefusal(401))
+        assertTrue(DownloadChunks.isRefusal(403))
+        assertTrue(DownloadChunks.isRefusal(410))
+        assertTrue(!DownloadChunks.isRefusal(404))
+        assertTrue(!DownloadChunks.isRefusal(500))
+        assertTrue(!DownloadChunks.isRefusal(206))
     }
 
     @Test fun youtubeAdaptivePairsAvcWithM4a() {

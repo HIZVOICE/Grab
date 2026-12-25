@@ -151,30 +151,67 @@ object LinkExtractor {
         return if (host.contains("youtube") || host.contains("youtu.be")) youtube(url) else generic(url)
     }
 
-    // V1.4: the pinned ANDROID 19.09.37 InnerTube client was
-    // retired by YouTube (HTTP 400 on Hizvoice's video, reproduced
-    // 2026-12-25). Current clients answer but return ADAPTIVE-only
-    // formats (video-only + audio-only, no muxed), so options pair
-    // AVC video with M4A audio and Engine muxes on-device.
-    // Chain order: ANDROID -> IOS -> ANDROID_VR. A client that
-    // bot-checks (LOGIN_REQUIRED), refuses HTTP, or returns no
-    // streams falls through to the next; errors are plain words,
-    // never a bare endpoint URL.
+    // V1.5: answering /player is not enough — the stream URL must
+    // serve the WHOLE file. Proven on Hizvoice's video
+    // DurT2xVHO5c, 2026-12-25 (audio itag 140, 2,728,647 B): the
+    // V1.4 chain ANDROID 20.10.38 / IOS 20.10.4 / ANDROID_VR
+    // returned URLs capped at the first 1 MiB — range 0-1048575
+    // answered 206, every range starting at >=1048576 and every
+    // no-range GET answered 403, so segment 1 finished and the
+    // rest died at exactly 1 MiB (his screenshot: seg 1 done at
+    // 24%, seg 2+ HTTP 403). Cause: GVS PO-token enforcement —
+    // yt-dlp marks android/ios/android_vr GVS PO token required,
+    // and android_vr formats have 403'd outright since
+    // 2026-08-17, so ANDROID_VR is dropped and ANDROID/IOS go
+    // last (versions updated to yt-dlp's current pins).
+    // IOS_PRODUCER is first because it was PROVEN end-to-end on
+    // that same video, even from a datacenter IP: adaptive AVC
+    // 1080p-144p + mp4a only, and full downloads completed
+    // (audio sequential + parallel-4 segments, video 720p
+    // 7,115,771 B sequential). No-range GETs were heavily
+    // throttled (86 s vs 3.3 s ranged), so Engine always ranges
+    // in capped chunks. TVHTML5 (Samsung) and VISIONOS are
+    // yt-dlp's no-PO-token defaults; they bot-checked from the
+    // datacenter probe, so they are unproven fallbacks kept
+    // after producer, before the 1 MiB-capped clients.
+    // A client that bot-checks (LOGIN_REQUIRED), refuses HTTP,
+    // or returns no streams falls through to the next; errors
+    // are plain words, never a bare endpoint URL.
     data class YtClient(
         val name: String, val version: String, val userAgent: String,
         val extra: Map<String, Any> = emptyMap()
     )
     val ytClients = listOf(
-        YtClient("ANDROID", "20.10.38",
-            "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
-            mapOf("androidSdkVersion" to 30)),
-        YtClient("IOS", "20.10.4",
-            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
-            mapOf("deviceModel" to "iPhone16,2")),
-        YtClient("ANDROID_VR", "1.65.10",
-            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            mapOf("androidSdkVersion" to 32, "deviceMake" to "Oculus",
-                "deviceModel" to "Quest 3"))
+        YtClient("IOS_PRODUCER", "0.147.945",
+            "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            mapOf("deviceMake" to "Apple", "deviceModel" to "iPhone16,2",
+                "osName" to "iPhone", "osVersion" to "18.3.2.22D82",
+                "userAgent" to
+                    "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)")),
+        YtClient("TVHTML5", "5.20260707",
+            "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+            mapOf("deviceMake" to "Samsung", "deviceModel" to "UKS9800",
+                "osName" to "Tizen", "osVersion" to "2.4.0",
+                "userAgent" to
+                    "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1")),
+        YtClient("VISIONOS", "1.02",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+            mapOf("deviceMake" to "Apple", "deviceModel" to "RealityDevice17,1",
+                "osName" to "visionOS", "osVersion" to "26.5.23O471",
+                "userAgent" to
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15")),
+        YtClient("ANDROID", "21.26.364",
+            "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
+            mapOf("androidSdkVersion" to 30, "osName" to "Android",
+                "osVersion" to "11",
+                "userAgent" to
+                    "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip")),
+        YtClient("IOS", "21.26.4",
+            "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            mapOf("deviceMake" to "Apple", "deviceModel" to "iPhone16,2",
+                "osName" to "iPhone", "osVersion" to "18.3.2.22D82",
+                "userAgent" to
+                    "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"))
     )
 
     /** One InnerTube format, reduced to what pairing needs. */
