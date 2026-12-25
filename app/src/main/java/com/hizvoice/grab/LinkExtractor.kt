@@ -112,7 +112,10 @@ data class ExtractOption(
     val label: String, val url: String, val ext: String,
     val audioOnly: Boolean = false,
     val headers: StreamHeaders = StreamHeaders.default(),
-    val kind: ExtractKind = if (audioOnly) ExtractKind.AUDIO else ExtractKind.NORMAL
+    val kind: ExtractKind = if (audioOnly) ExtractKind.AUDIO else ExtractKind.NORMAL,
+    // V1.4 adaptive YouTube: video-only stream + this M4A audio
+    // companion; Engine downloads both and muxes to one MP4.
+    val companionUrl: String? = null
 )
 data class ExtractResult(
     val title: String, val options: List<ExtractOption>,
@@ -148,54 +151,170 @@ object LinkExtractor {
         return if (host.contains("youtube") || host.contains("youtu.be")) youtube(url) else generic(url)
     }
 
+    // V1.4: the pinned ANDROID 19.09.37 InnerTube client was
+    // retired by YouTube (HTTP 400 on Hizvoice's video, reproduced
+    // 2026-12-25). Current clients answer but return ADAPTIVE-only
+    // formats (video-only + audio-only, no muxed), so options pair
+    // AVC video with M4A audio and Engine muxes on-device.
+    // Chain order: ANDROID -> IOS -> ANDROID_VR. A client that
+    // bot-checks (LOGIN_REQUIRED), refuses HTTP, or returns no
+    // streams falls through to the next; errors are plain words,
+    // never a bare endpoint URL.
+    data class YtClient(
+        val name: String, val version: String, val userAgent: String,
+        val extra: Map<String, Any> = emptyMap()
+    )
+    val ytClients = listOf(
+        YtClient("ANDROID", "20.10.38",
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip",
+            mapOf("androidSdkVersion" to 30)),
+        YtClient("IOS", "20.10.4",
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
+            mapOf("deviceModel" to "iPhone16,2")),
+        YtClient("ANDROID_VR", "1.65.10",
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            mapOf("androidSdkVersion" to 32, "deviceMake" to "Oculus",
+                "deviceModel" to "Quest 3"))
+    )
+
+    /** One InnerTube format, reduced to what pairing needs. */
+    data class YtFormat(
+        val url: String, val mime: String, val height: Int = 0,
+        val bitrate: Int = 0, val qualityLabel: String = ""
+    )
+
+    /**
+     * Build picker options from muxed + adaptive formats.
+     * Muxed wins per height (no merge needed); otherwise AVC
+     * (avc1) video pairs with the best M4A (mp4a) audio as a
+     * companion the Engine muxes in. No pairable audio -> the
+     * video pill is honestly labelled "(no sound)".
+     */
+    fun youtubeOptions(
+        muxed: List<YtFormat>, adaptive: List<YtFormat>,
+        headers: StreamHeaders
+    ): List<ExtractOption> {
+        val audios = adaptive.filter { it.mime.startsWith("audio") }
+        val bestM4a = audios.filter {
+            it.mime.contains("audio/mp4") && it.mime.contains("mp4a")
+        }.maxByOrNull { it.bitrate }
+        val bestAudio = bestM4a ?: audios.maxByOrNull { it.bitrate }
+
+        data class Cand(val height: Int, val opt: ExtractOption, val muxed: Boolean)
+        val cands = mutableListOf<Cand>()
+        for (f in muxed) {
+            if (f.url.isBlank() || !f.mime.startsWith("video")) continue
+            val h = if (f.height > 0) f.height
+                else f.qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: 0
+            val label = f.qualityLabel.ifBlank { if (h > 0) "${h}p" else "video" }
+            cands += Cand(h, ExtractOption("Normal \u00b7 $label", f.url,
+                DownloadNaming.extFromMime(f.mime) ?: "mp4", headers = headers), true)
+        }
+        for (f in adaptive) {
+            if (f.url.isBlank() || !f.mime.startsWith("video/mp4") ||
+                !f.mime.contains("avc1")) continue
+            val h = if (f.height > 0) f.height
+                else f.qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: 0
+            val label = f.qualityLabel.ifBlank { if (h > 0) "${h}p" else "video" }
+            val opt = if (bestM4a != null) ExtractOption(
+                "Normal \u00b7 $label", f.url, "mp4", headers = headers,
+                companionUrl = bestM4a.url)
+            else ExtractOption("Normal \u00b7 $label (no sound)", f.url, "mp4",
+                headers = headers)
+            cands += Cand(h, opt, false)
+        }
+        val byHeight = cands.groupBy { it.height }.values.map { group ->
+            group.firstOrNull { it.muxed } ?: group.first()
+        }.sortedByDescending { it.height }.take(6)
+        val opts = byHeight.map { it.opt }.toMutableList()
+        bestAudio?.let {
+            opts += ExtractOption("Audio only", it.url,
+                DownloadNaming.extFromMime(it.mime) ?: "m4a",
+                true, headers, ExtractKind.AUDIO)
+        }
+        return opts
+    }
+
+    /** Plain-words YouTube failure; never leaks the endpoint URL. */
+    fun youtubeError(status: String?, reason: String?, http: Int?): String = when {
+        status == "LOGIN_REQUIRED" ->
+            "YouTube is bot-checking this connection (sign-in required) — try again on mobile data or another network"
+        status == "AGE_VERIFICATION_REQUIRED" || reason?.contains("age", true) == true ->
+            "That YouTube video is age-restricted and needs sign-in"
+        status == "UNPLAYABLE" || status == "ERROR" ->
+            reason?.ifBlank { null }?.let { "YouTube says: $it" }
+                ?: "That YouTube video is unavailable (private, removed, or region-blocked)"
+        http != null -> "YouTube refused the stream request (HTTP $http)"
+        !reason.isNullOrBlank() -> "YouTube says: $reason"
+        else -> "YouTube returned no downloadable streams (login/age/DRM protected?)"
+    }
+
     private fun youtube(url: String): ExtractResult {
         val id = Regex("""(?:v=|youtu\.be/|shorts/|embed/|live/)([A-Za-z0-9_-]{6,})""").find(url)?.groupValues?.get(1)
             ?: throw IllegalStateException("Could not find the video id in that YouTube link")
-        val ua = "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip"
-        val body = JSONObject().put("videoId", id).put("context", JSONObject().put("client",
-            JSONObject().put("clientName", "ANDROID").put("clientVersion", "19.09.37").put("androidSdkVersion", 30)))
+        var lastError = youtubeError(null, null, null)
+        for (client in ytClients) {
+            try {
+                return youtubeWithClient(url, id, client)
+            } catch (e: IllegalStateException) {
+                lastError = e.message ?: lastError
+            } catch (e: Exception) {
+                lastError = "Could not reach YouTube (${e.message ?: "network error"})"
+            }
+        }
+        throw IllegalStateException(lastError)
+    }
+
+    private fun youtubeWithClient(url: String, id: String, client: YtClient): ExtractResult {
+        val clientJson = JSONObject()
+            .put("clientName", client.name).put("clientVersion", client.version)
+            .put("hl", "en").put("gl", "US")
+        client.extra.forEach { (k, v) -> clientJson.put(k, v) }
+        val body = JSONObject().put("videoId", id)
+            .put("context", JSONObject().put("client", clientJson))
+            .put("playbackContext", JSONObject().put("contentPlaybackContext",
+                JSONObject().put("html5Preference", "HTML5_PREF_WANTS")))
         val conn = (URL("https://www.youtube.com/youtubei/v1/player").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"; doOutput = true; connectTimeout = 15000; readTimeout = 20000
             setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("User-Agent", ua)
+            setRequestProperty("User-Agent", client.userAgent)
             setRequestProperty("Accept-Language", "en-US,en;q=0.9")
             setRequestProperty("Origin", "https://www.youtube.com")
             setRequestProperty("Referer", url)
         }
         conn.outputStream.use { it.write(body.toString().toByteArray()) }
         val code = conn.responseCode
-        if (code !in 200..299) throw IllegalStateException(
-            "YouTube refused the stream request (HTTP $code) — login/age/DRM protected?")
-        // Same browser identity for googlevideo: UA + cookies + Referer.
+        if (code !in 200..299) {
+            // Read the error body so the connection closes cleanly;
+            // the message stays plain (old Files bug showed the URL).
+            runCatching { conn.errorStream?.bufferedReader()?.readText() }
+            conn.disconnect()
+            throw IllegalStateException(youtubeError(null, null, code))
+        }
+        // Same identity for googlevideo: client UA + cookies + Referer.
         val headers = StreamHeaders(
-            userAgent = ua, referer = url, accept = "*/*",
+            userAgent = client.userAgent, referer = url, accept = "*/*",
             origin = "https://www.youtube.com"
         ).withResponseCookies(conn)
         val json = JSONObject(conn.inputStream.bufferedReader().readText())
+        conn.disconnect()
         val title = json.optJSONObject("videoDetails")?.optString("title")?.ifBlank { null } ?: "YouTube video"
-        val sd = json.optJSONObject("streamingData") ?: throw IllegalStateException(
-            json.optJSONObject("playabilityStatus")?.optString("reason")?.ifBlank { null }
-                ?: "YouTube returned no streams (login/age/DRM protected?)")
-        val opts = mutableListOf<ExtractOption>()
-        val muxed = sd.optJSONArray("formats")
-        if (muxed != null) for (i in 0 until muxed.length()) {
-            val f = muxed.getJSONObject(i); val u = unescape(f.optString("url")); if (u.isBlank()) continue
-            val mime = f.optString("mimeType"); val ext = DownloadNaming.extFromMime(mime) ?: "mp4"
-            opts += ExtractOption("Normal \u00b7 ${f.optString("qualityLabel").ifBlank { f.optInt("height").toString() + "p" }}", u, ext, headers = headers)
-        }
-        val adaptive = sd.optJSONArray("adaptiveFormats")
-        var bestAudio: ExtractOption? = null; var bestBitrate = -1
-        if (adaptive != null) for (i in 0 until adaptive.length()) {
-            val f = adaptive.getJSONObject(i); val u = unescape(f.optString("url")); if (u.isBlank()) continue
-            val mime = f.optString("mimeType")
-            if (mime.startsWith("audio") && f.optInt("bitrate") > bestBitrate) {
-                bestBitrate = f.optInt("bitrate")
-                bestAudio = ExtractOption("Audio only", u, DownloadNaming.extFromMime(mime) ?: "m4a", true, headers, ExtractKind.AUDIO)
+        val playability = json.optJSONObject("playabilityStatus")
+        val sd = json.optJSONObject("streamingData")
+        fun formats(key: String): List<YtFormat> {
+            val arr = sd?.optJSONArray(key) ?: return emptyList()
+            return (0 until arr.length()).mapNotNull { i ->
+                val f = arr.optJSONObject(i) ?: return@mapNotNull null
+                val u = unescape(f.optString("url"))
+                if (u.isBlank()) null else YtFormat(u, f.optString("mimeType"),
+                    f.optInt("height"), f.optInt("bitrate"), f.optString("qualityLabel"))
             }
         }
-        bestAudio?.let { opts += it }
-        if (opts.isEmpty()) throw IllegalStateException("No downloadable streams found (protected video?)")
-        return ExtractResult(title, opts.distinctBy { it.label }, url)
+        val opts = youtubeOptions(formats("formats"), formats("adaptiveFormats"), headers)
+        if (opts.isEmpty()) throw IllegalStateException(youtubeError(
+            playability?.optString("status")?.ifBlank { null },
+            playability?.optString("reason")?.ifBlank { null }, null))
+        return ExtractResult(title, opts, url)
     }
 
     private class PageHttpException(val code: Int) : IOException("HTTP $code")

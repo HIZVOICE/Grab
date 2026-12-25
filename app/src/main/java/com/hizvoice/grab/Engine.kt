@@ -60,6 +60,15 @@ class GrabTask(
     @Volatile var sourceUrl: String? = null   // page link, for stream refresh
     @Volatile var optionLabel: String? = null
     @Volatile var audioOnly: Boolean = false
+    // V1.4 adaptive YouTube companion audio: downloaded as a second
+    // part, then muxed with the video part into one MP4. Persisted
+    // so pause/restart/resume keep the pair and merge stage.
+    @Volatile var companionUrl: String? = null
+    @Volatile var companionTotal: Long = 0
+    @Volatile var companionDownloaded: Long = 0
+    @Volatile var companionSegments: LongArray = LongArray(0)
+    @Volatile var companionSegmentCount: Int = 0
+    @Volatile var videoTotal: Long = 0  // adaptive: video part size (t.total = combined)
     val createdAt: Long = System.currentTimeMillis()
     val progress: Float get() = if (total > 0) (downloaded.toFloat() / total).coerceIn(0f, 1f) else 0f
 }
@@ -82,13 +91,15 @@ object GrabEngine {
     fun enqueueHttp(
         url: String, title: String, fileName: String,
         headers: StreamHeaders? = null, sourceUrl: String? = null,
-        optionLabel: String? = null, audioOnly: Boolean = false
+        optionLabel: String? = null, audioOnly: Boolean = false,
+        companionUrl: String? = null
     ): GrabTask {
         val t = GrabTask(UUID.randomUUID().toString(), TaskKind.HTTP, url, title, fileName)
         t.headers = headers ?: StreamHeaders.default()
         t.sourceUrl = sourceUrl
         t.optionLabel = optionLabel
         t.audioOnly = audioOnly
+        t.companionUrl = companionUrl
         add(t); return t
     }
     fun enqueueMagnet(uri: String): GrabTask {
@@ -135,10 +146,14 @@ object GrabEngine {
         cancel(t)
         synchronized(tasks) { tasks.remove(t) }
         runCatching { partFile(t).delete() }
+        runCatching { companionPartFile(t).delete() }
+        runCatching { muxFile(t).delete() }
         persist(); notifyUi()
     }
 
     private fun partFile(t: GrabTask) = File(stagingDir(), t.id + ".part")
+    private fun companionPartFile(t: GrabTask) = File(stagingDir(), t.id + ".audio.part")
+    private fun muxFile(t: GrabTask) = File(stagingDir(), t.id + ".mux.mp4")
 
     private fun runTask(t: GrabTask) {
         if (t.cancelled.get()) return
@@ -181,10 +196,10 @@ object GrabEngine {
         val mime: String?, val dispositionName: String?
     )
 
-    private fun probe(t: GrabTask, useRange: Boolean): Probe {
-        var total = t.total; var ranges = false
+    private fun probe(t: GrabTask, url: String, useRange: Boolean, knownTotal: Long): Probe {
+        var total = knownTotal; var ranges = false
         var mime: String? = null; var dispositionName: String? = null
-        val conn = open(t, t.url, if (useRange) "bytes=0-0" else null)
+        val conn = open(t, url, if (useRange) "bytes=0-0" else null)
         val code = conn.responseCode
         mime = conn.contentType
         dispositionName = conn.getHeaderField("Content-Disposition")
@@ -218,100 +233,323 @@ object GrabEngine {
             ?: result.options.firstOrNull { it.audioOnly == t.audioOnly }
             ?: result.options.firstOrNull() ?: return false
         t.url = opt.url
+        t.companionUrl = opt.companionUrl
         t.headers = opt.headers
         t.optionLabel = opt.label
         t.segments = LongArray(0); t.segmentCount = 0
         t.downloaded = 0; t.total = 0
+        t.companionSegments = LongArray(0); t.companionSegmentCount = 0
+        t.companionDownloaded = 0; t.companionTotal = 0; t.videoTotal = 0
         runCatching { partFile(t).delete() }
+        runCatching { companionPartFile(t).delete() }
+        runCatching { muxFile(t).delete() }
         persist(); notifyUi()
         return true
     }
 
-    private fun runHttp(t: GrabTask) {
-        val part = partFile(t)
-        // Probe with the captured page headers. Some CDNs refuse a
-        // Range probe but serve a plain GET; try plain before failing.
-        // A refused probe on an extracted stream triggers one
-        // re-extract from the source page (fresh signed URL/cookies).
+    /**
+     * Download one stream part (primary or companion audio) with
+     * segment resume. [segments] is mutated in place so the task's
+     * persisted array stays live; [progressOffset] is bytes already
+     * counted from the other part, for one combined progress bar.
+     * Returns (total, mime).
+     */
+    private fun downloadPart(
+        t: GrabTask, url: String, part: File, segments: LongArray,
+        segmentCount: Int, knownTotal: Long, progressOffset: Long,
+        allowRefresh: Boolean, label: String
+    ): PartResult {
         var probeResult: Probe? = null
         var refreshed = false
+        var currentUrl = url
         while (true) {
-            var pr = runCatching { probe(t, useRange = true) }.getOrNull()
+            var pr = runCatching { probe(t, currentUrl, useRange = true, knownTotal) }.getOrNull()
             if (pr != null && pr.code in setOf(400, 401, 403, 405, 410, 416)) {
-                val plain = runCatching { probe(t, useRange = false) }.getOrNull()
+                val plain = runCatching { probe(t, currentUrl, useRange = false, knownTotal) }.getOrNull()
                 if (plain != null && plain.code in 200..299) pr = plain
             }
-            if (pr != null && pr.code in setOf(400, 401, 403, 410) &&
+            if (allowRefresh && pr != null && pr.code in setOf(400, 401, 403, 410) &&
                 !refreshed && refreshStream(t)) {
                 refreshed = true
-                continue
+                // refreshStream reset both parts; restart as primary.
+                throw StreamRefreshedException()
             }
             probeResult = pr
             break
         }
         val pr = probeResult
         if (pr != null && pr.code !in 200..299) throw IllegalStateException(
-            "CDN refused the download (HTTP ${pr.code}) even with the page " +
+            "CDN refused the $label download (HTTP ${pr.code}) even with the page " +
             "headers/cookies" + if (t.sourceUrl != null)
                 " — the stream link may have expired; re-share the page link to Grab"
             else " — the link may have expired or need login")
-        var total = pr?.total ?: t.total
+        val total = pr?.total ?: knownTotal
         val ranges = pr?.ranges ?: false
-        val mime = pr?.mime
-        val dispositionName = pr?.dispositionName
-        if (total > 0) t.total = total
-        if (dispositionName != null && t.fileName.startsWith("download")) {
-            t.fileName = DownloadNaming.sanitizeTitle(dispositionName.substringBeforeLast('.')) +
-                (dispositionName.substringAfterLast('.', "").let { if (it.isNotBlank()) ".$it" else "" })
-        }
-        val magicExt = { DownloadNaming.extFromMime(mime) }
-        t.fileName = DownloadNaming.ensureExtension(t.fileName, magicExt())
-
-        val segCount = if (ranges && total > 2_000_000) 4 else 1
-        if (t.segmentCount != segCount || t.segments.size != segCount) {
-            t.segmentCount = segCount; t.segments = LongArray(segCount)
-            if (segCount == 1 && part.exists()) t.segments[0] = part.length()
-        }
         if (!part.exists()) { part.parentFile?.mkdirs(); part.createNewFile() }
         if (total > 0) RandomAccessFile(part, "rw").use { if (it.length() < total) it.setLength(total) }
 
-        val downloadedCounter = AtomicLong(t.segments.sum())
-        t.downloaded = downloadedCounter.get()
+        var segCount = segmentCount
+        if ((!ranges || total == 0L) && segCount > 1) {
+            // Server will not range: one stream only. Bytes already
+            // fetched in later segments cannot be trusted as a
+            // prefix, so restart this part cleanly.
+            if (segments.drop(1).any { it > 0 }) {
+                segments.fill(0)
+                runCatching { RandomAccessFile(part, "rw").use { it.setLength(0) } }
+            }
+            segCount = 1
+        }
+        val counter = AtomicLong(segments.take(segCount).sum())
+        t.downloaded = progressOffset + counter.get()
         val speedTracker = SpeedTracker { bps -> t.speedBps = bps; notifyUi() }
         val errors = mutableListOf<Exception>()
         val threads = (0 until segCount).map { seg ->
             Thread {
-                try { downloadSegment(t, part, seg, segCount, total, ranges, downloadedCounter, speedTracker) }
-                catch (e: Exception) { synchronized(errors) { errors += e } }
+                try {
+                    downloadSegment(t, currentUrl, part, seg, segCount, total, ranges,
+                        counter, speedTracker, segments, progressOffset)
+                } catch (e: Exception) { synchronized(errors) { errors += e } }
             }.apply { start() }
         }
         threads.forEach { it.join() }
         if (t.cancelled.get()) throw InterruptedException("Cancelled")
-        if (t.paused.get()) { t.state = TaskState.PAUSED; t.status = "Paused"; persist(); return }
         if (errors.isNotEmpty()) throw errors.first()
-        if (total > 0 && downloadedCounter.get() < total)
-            throw IllegalStateException("Incomplete download (${downloadedCounter.get()}/$total bytes)")
-
-        // Extension from magic bytes if still generic
-        val head = ByteArray(16)
-        RandomAccessFile(part, "r").use { it.read(head) }
-        t.fileName = DownloadNaming.ensureExtension(t.fileName, DownloadNaming.extFromMagic(head))
-        t.status = "Saving to Download/Grab"; notifyUi()
-        val (uri, path) = publish(part, t.fileName)
-        t.resultUri = uri?.toString(); t.resultPath = path
-        t.sha256 = sha256(part)
-        part.delete()
-        t.downloaded = if (total > 0) total else downloadedCounter.get()
-        if (t.total == 0L) t.total = t.downloaded
+        if (!t.paused.get() && total > 0 && counter.get() < total)
+            throw IllegalStateException("Incomplete $label download (${counter.get()}/$total bytes)")
+        return PartResult(total, pr?.mime, pr?.dispositionName)
     }
 
+    private data class PartResult(val total: Long, val mime: String?, val dispositionName: String?)
+
+    private class StreamRefreshedException : Exception()
+
+    private fun segCountFor(total: Long, rangesHint: Boolean = true): Int =
+        if (rangesHint && total > 2_000_000) 4 else 1
+
+    private fun runHttp(t: GrabTask) {
+        // A refused extracted stream re-extracts once (fresh signed
+        // URLs for BOTH parts) and restarts cleanly.
+        try {
+            runHttpInner(t)
+        } catch (e: StreamRefreshedException) {
+            runHttpInner(t)
+        }
+    }
+
+    private fun runHttpInner(t: GrabTask) {
+        val part = partFile(t)
+        val companion = t.companionUrl
+        if (companion == null) {
+            // Single stream: original V1.3 path.
+            if (t.segmentCount == 0 || t.segments.size != t.segmentCount) {
+                // Probe first to size segments like before.
+                val pr = runCatching { probe(t, t.url, useRange = true, t.total) }.getOrNull()
+                val total0 = pr?.total ?: t.total
+                val sc = segCountFor(total0, pr?.ranges ?: false)
+                t.segmentCount = sc; t.segments = LongArray(sc)
+                if (sc == 1 && part.exists()) t.segments[0] = part.length()
+                if (total0 > 0) t.total = total0
+            }
+            val res = downloadPart(t, t.url, part, t.segments,
+                t.segmentCount, t.total, 0, allowRefresh = true, label = "video")
+            val total = res.total; val mime = res.mime
+            if (res.dispositionName != null && t.fileName.startsWith("download")) {
+                t.fileName = DownloadNaming.sanitizeTitle(
+                    res.dispositionName.substringBeforeLast('.')) +
+                    (res.dispositionName.substringAfterLast('.', "")
+                        .let { if (it.isNotBlank()) ".$it" else "" })
+            }
+            if (t.paused.get()) { t.state = TaskState.PAUSED; t.status = "Paused"; persist(); return }
+            if (total > 0) t.total = total
+            val head = ByteArray(16)
+            if (part.exists() && part.length() > 0)
+                RandomAccessFile(part, "r").use { it.read(head) }
+            t.fileName = DownloadNaming.ensureExtension(t.fileName,
+                DownloadNaming.extFromMime(mime) ?: DownloadNaming.extFromMagic(head))
+            t.status = "Saving to Download/Grab"; notifyUi()
+            val (uri, path) = publish(part, t.fileName)
+            t.resultUri = uri?.toString(); t.resultPath = path
+            t.sha256 = sha256(part)
+            part.delete()
+            t.downloaded = if (t.total > 0) t.total else t.downloaded
+            if (t.total == 0L) t.total = t.downloaded
+            return
+        }
+
+        // Adaptive pair: video part + audio companion, then mux.
+        val audioPart = companionPartFile(t)
+        // Probe both up front for one honest combined total.
+        if (t.videoTotal == 0L) {
+            // Old persisted adaptive tasks stored video size in total.
+            if (t.companionTotal == 0L && t.total > 0) t.videoTotal = t.total
+            else {
+                val pr = runCatching { probe(t, t.url, useRange = true, 0) }.getOrNull()
+                if (pr != null && pr.total > 0) t.videoTotal = pr.total
+            }
+        }
+        if (t.companionTotal == 0L) {
+            val pr = runCatching { probe(t, companion, useRange = true, 0) }.getOrNull()
+            if (pr != null && pr.total > 0) t.companionTotal = pr.total
+        }
+        val videoTotal = t.videoTotal
+        val audioTotal = t.companionTotal
+        if (videoTotal > 0 && audioTotal > 0) t.total = videoTotal + audioTotal
+        if (t.segmentCount == 0 || t.segments.size != t.segmentCount) {
+            val sc = segCountFor(videoTotal)
+            t.segmentCount = sc; t.segments = LongArray(sc)
+            if (sc == 1 && part.exists() && part.length() <= videoTotal)
+                t.segments[0] = part.length()
+        }
+        if (t.companionSegmentCount == 0 ||
+            t.companionSegments.size != t.companionSegmentCount) {
+            val sc = segCountFor(audioTotal)
+            t.companionSegmentCount = sc; t.companionSegments = LongArray(sc)
+            if (sc == 1 && audioPart.exists() && audioPart.length() <= audioTotal)
+                t.companionSegments[0] = audioPart.length()
+        }
+        val videoDone = videoTotal > 0 && t.segments.sum() >= videoTotal &&
+            part.exists() && part.length() >= videoTotal
+        if (!videoDone) {
+            t.status = "Downloading video"; notifyUi()
+            val res = downloadPart(t, t.url, part, t.segments,
+                t.segmentCount, videoTotal, 0, allowRefresh = true, label = "video")
+            if (res.total > 0) {
+                t.videoTotal = res.total
+                if (t.companionTotal > 0) t.total = res.total + t.companionTotal
+            }
+            persist()
+            if (t.paused.get()) { t.state = TaskState.PAUSED; t.status = "Paused"; persist(); return }
+        }
+        val audioDone = audioTotal > 0 && t.companionSegments.sum() >= audioTotal &&
+            audioPart.exists() && audioPart.length() >= audioTotal
+        if (!audioDone) {
+            t.status = "Downloading audio"; notifyUi()
+            val res = downloadPart(t, companion, audioPart, t.companionSegments,
+                t.companionSegmentCount, audioTotal, t.videoTotal,
+                allowRefresh = true, label = "audio")
+            if (res.total > 0) {
+                t.companionTotal = res.total
+                t.total = t.videoTotal + res.total
+            }
+            t.companionDownloaded = t.companionSegments.sum()
+            persist()
+            if (t.paused.get()) { t.state = TaskState.PAUSED; t.status = "Paused"; persist(); return }
+        }
+        if (t.cancelled.get()) throw InterruptedException("Cancelled")
+
+        t.status = "Merging video + audio"; notifyUi()
+        val muxed = muxFile(t)
+        try {
+            muxMp4(t, part, audioPart, muxed)
+        } catch (e: Exception) {
+            // Parts stay on disk: Resume retries only the merge.
+            throw IllegalStateException(
+                "Downloaded video and audio, but merging failed: " +
+                "${e.message ?: e.javaClass.simpleName} — tap Resume to retry the merge")
+        }
+        t.fileName = DownloadNaming.ensureExtension(
+            t.fileName.substringBeforeLast('.') + ".mp4", "mp4")
+        t.status = "Saving to Download/Grab"; notifyUi()
+        val (uri, path) = publish(muxed, t.fileName)
+        t.resultUri = uri?.toString(); t.resultPath = path
+        t.sha256 = sha256(muxed)
+        part.delete(); audioPart.delete(); muxed.delete()
+        t.total = t.videoTotal + t.companionTotal
+        t.downloaded = t.total
+        t.companionDownloaded = t.companionTotal
+    }
+
+    /**
+     * Mux AVC video + AAC audio into one MP4 with the platform
+     * MediaExtractor/MediaMuxer (no ffmpeg, APK stays tiny).
+     * Samples interleave by presentation time.
+     */
+    private fun muxMp4(t: GrabTask, video: File, audio: File, out: File) {
+        val vEx = android.media.MediaExtractor()
+        val aEx = android.media.MediaExtractor()
+        var muxer: android.media.MediaMuxer? = null
+        try {
+            vEx.setDataSource(video.absolutePath)
+            aEx.setDataSource(audio.absolutePath)
+            fun trackOf(ex: android.media.MediaExtractor, prefix: String): Int {
+                for (i in 0 until ex.trackCount) {
+                    val mime = ex.getTrackFormat(i)
+                        .getString(android.media.MediaFormat.KEY_MIME) ?: ""
+                    if (mime.startsWith(prefix)) return i
+                }
+                return -1
+            }
+            val vTrack = trackOf(vEx, "video/")
+            val aTrack = trackOf(aEx, "audio/")
+            require(vTrack >= 0) { "no video track in downloaded part" }
+            require(aTrack >= 0) { "no audio track in downloaded part" }
+            vEx.selectTrack(vTrack); aEx.selectTrack(aTrack)
+            val vFmt = vEx.getTrackFormat(vTrack)
+            val aFmt = aEx.getTrackFormat(aTrack)
+            if (out.exists()) out.delete()
+            muxer = android.media.MediaMuxer(out.absolutePath,
+                android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val vOut = muxer.addTrack(vFmt)
+            val aOut = muxer.addTrack(aFmt)
+            if (vFmt.containsKey(android.media.MediaFormat.KEY_ROTATION))
+                muxer.setOrientationHint(
+                    vFmt.getInteger(android.media.MediaFormat.KEY_ROTATION))
+            muxer.start()
+            val maxBuf = maxOf(
+                if (vFmt.containsKey(android.media.MediaFormat.KEY_MAX_INPUT_SIZE))
+                    vFmt.getInteger(android.media.MediaFormat.KEY_MAX_INPUT_SIZE) else 0,
+                if (aFmt.containsKey(android.media.MediaFormat.KEY_MAX_INPUT_SIZE))
+                    aFmt.getInteger(android.media.MediaFormat.KEY_MAX_INPUT_SIZE) else 0,
+                1024 * 1024)
+            val buf = java.nio.ByteBuffer.allocate(maxBuf)
+            val info = android.media.MediaCodec.BufferInfo()
+            var vDone = false; var aDone = false
+            while (!vDone || !aDone) {
+                if (t.cancelled.get()) throw InterruptedException("Cancelled")
+                val vTime = if (vDone) Long.MAX_VALUE else vEx.sampleTime
+                val aTime = if (aDone) Long.MAX_VALUE else aEx.sampleTime
+                if (vTime < 0) vDone = true
+                if (aTime < 0) aDone = true
+                if (vDone && aDone) break
+                if (!vDone && (aDone || vTime <= aTime)) {
+                    buf.clear()
+                    val n = vEx.readSampleData(buf, 0)
+                    if (n < 0) { vDone = true; continue }
+                    info.set(0, n, vEx.sampleTime,
+                        if (vEx.sampleFlags and
+                            android.media.MediaExtractor.SAMPLE_FLAG_SYNC != 0)
+                            android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                    muxer.writeSampleData(vOut, buf, info)
+                    vEx.advance()
+                } else if (!aDone) {
+                    buf.clear()
+                    val n = aEx.readSampleData(buf, 0)
+                    if (n < 0) { aDone = true; continue }
+                    info.set(0, n, aEx.sampleTime,
+                        if (aEx.sampleFlags and
+                            android.media.MediaExtractor.SAMPLE_FLAG_SYNC != 0)
+                            android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                    muxer.writeSampleData(aOut, buf, info)
+                    aEx.advance()
+                }
+            }
+            muxer.stop()
+        } finally {
+            runCatching { muxer?.release() }
+            vEx.release(); aEx.release()
+        }
+        require(out.exists() && out.length() > 0) { "merged file is empty" }
+    }
+
+
     private fun downloadSegment(
-        t: GrabTask, part: File, seg: Int, segCount: Int, total: Long,
-        ranges: Boolean, counter: AtomicLong, speed: SpeedTracker
+        t: GrabTask, url: String, part: File, seg: Int, segCount: Int, total: Long,
+        ranges: Boolean, counter: AtomicLong, speed: SpeedTracker,
+        segments: LongArray, progressOffset: Long
     ) {
         val segStart = if (total > 0) total * seg / segCount else 0
         val segEnd = if (total > 0) (if (seg == segCount - 1) total else total * (seg + 1) / segCount) else Long.MAX_VALUE
-        var pos = segStart + t.segments[seg]
+        var pos = segStart + segments[seg]
         if (total > 0 && pos >= segEnd) return
         var attempt = 0
         while (true) {
@@ -322,7 +560,7 @@ object GrabEngine {
                     pos > 0 && segCount == 1 -> "bytes=$pos-"
                     else -> null
                 }
-                val conn = open(t, t.url, range)
+                val conn = open(t, url, range)
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     conn.disconnect()
@@ -334,7 +572,7 @@ object GrabEngine {
                 }
                 if (pos > segStart && code == 200 && segCount == 1) {
                     // server ignored Range: restart single stream
-                    counter.addAndGet(-t.segments[seg]); t.segments[seg] = 0; pos = segStart
+                    counter.addAndGet(-segments[seg]); segments[seg] = 0; pos = segStart
                 }
                 val raf = RandomAccessFile(part, "rw")
                 raf.seek(pos)
@@ -348,8 +586,8 @@ object GrabEngine {
                         if (n < 0) break
                         raf.write(buf, 0, n)
                         pos += n
-                        t.segments[seg] = pos - segStart
-                        t.downloaded = counter.addAndGet(n.toLong())
+                        segments[seg] = pos - segStart
+                        t.downloaded = progressOffset + counter.addAndGet(n.toLong())
                         speed.add(n)
                         if (t.downloaded % (512 * 1024) < n) { persist(); notifyUi() }
                     }
@@ -510,6 +748,12 @@ object GrabEngine {
                     put("sourceUrl", t.sourceUrl ?: "")
                     put("optionLabel", t.optionLabel ?: "")
                     put("audioOnly", t.audioOnly)
+                    put("companionUrl", t.companionUrl ?: "")
+                    put("companionTotal", t.companionTotal)
+                    put("companionDownloaded", t.companionDownloaded)
+                    put("companionSegmentCount", t.companionSegmentCount)
+                    put("companionSegments", JSONArray(t.companionSegments.toList()))
+                    put("videoTotal", t.videoTotal)
                     put("segmentCount", t.segmentCount)
                     put("segments", JSONArray(t.segments.toList()))
                 })
@@ -537,6 +781,14 @@ object GrabEngine {
                 t.sourceUrl = o.optString("sourceUrl").ifBlank { null }
                 t.optionLabel = o.optString("optionLabel").ifBlank { null }
                 t.audioOnly = o.optBoolean("audioOnly")
+                t.companionUrl = o.optString("companionUrl").ifBlank { null }
+                t.companionTotal = o.optLong("companionTotal")
+                t.companionDownloaded = o.optLong("companionDownloaded")
+                t.companionSegmentCount = o.optInt("companionSegmentCount")
+                val csegs = o.optJSONArray("companionSegments")
+                if (csegs != null) t.companionSegments =
+                    LongArray(csegs.length()) { csegs.optLong(it) }
+                t.videoTotal = o.optLong("videoTotal")
                 t.segmentCount = o.optInt("segmentCount")
                 val segs = o.optJSONArray("segments")
                 if (segs != null) t.segments = LongArray(segs.length()) { segs.optLong(it) }

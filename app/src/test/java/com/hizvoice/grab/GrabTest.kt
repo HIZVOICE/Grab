@@ -137,4 +137,68 @@ class GrabTest {
         assertEquals(UpdateKind.UPDATE_AVAILABLE,
             UpdateCheck.evaluate(body, "1.2").kind)
     }
+
+    @Test fun youtubeClientChainNoRetiredClient() {
+        // V1.4: ANDROID 19.09.37 retired (HTTP 400). Chain order
+        // ANDROID -> IOS -> ANDROID_VR, current versions only.
+        assertEquals(listOf("ANDROID", "IOS", "ANDROID_VR"),
+            LinkExtractor.ytClients.map { it.name })
+        assertEquals(listOf("20.10.38", "20.10.4", "1.65.10"),
+            LinkExtractor.ytClients.map { it.version })
+        assertTrue(LinkExtractor.ytClients.none { it.version == "19.09.37" })
+    }
+
+    @Test fun youtubeAdaptivePairsAvcWithM4a() {
+        // Current clients: adaptive-only. AVC video must pair with
+        // best M4A as companion (Engine muxes), AV01 skipped,
+        // Audio only = best M4A, qualities high -> low.
+        val adaptive = listOf(
+            LinkExtractor.YtFormat("https://v/1080", "video/mp4; codecs=\"avc1.640020\"", 1080, 650000, "1080p"),
+            LinkExtractor.YtFormat("https://v/1080av01", "video/mp4; codecs=\"av01.0.08M.08\"", 1080, 390000, "1080p"),
+            LinkExtractor.YtFormat("https://v/720", "video/mp4; codecs=\"avc1.64001F\"", 720, 410000, "720p"),
+            LinkExtractor.YtFormat("https://a/low", "audio/mp4; codecs=\"mp4a.40.5\"", 0, 50000),
+            LinkExtractor.YtFormat("https://a/best", "audio/mp4; codecs=\"mp4a.40.2\"", 0, 131000))
+        val opts = LinkExtractor.youtubeOptions(emptyList(), adaptive, StreamHeaders.default())
+        assertEquals(listOf("Normal \u00b7 1080p", "Normal \u00b7 720p", "Audio only"),
+            opts.map { it.label })
+        assertEquals("https://a/best", opts[0].companionUrl)
+        assertEquals("https://a/best", opts[1].companionUrl)
+        assertEquals("mp4", opts[0].ext)
+        assertTrue(opts[2].audioOnly)
+        assertEquals("https://a/best", opts[2].url)
+        assertEquals(null, opts[2].companionUrl)
+    }
+
+    @Test fun youtubeMuxedWinsPerHeight() {
+        val muxed = listOf(LinkExtractor.YtFormat(
+            "https://v/mux720", "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"", 720, 900000, "720p"))
+        val adaptive = listOf(
+            LinkExtractor.YtFormat("https://v/720", "video/mp4; codecs=\"avc1.64001F\"", 720, 410000, "720p"),
+            LinkExtractor.YtFormat("https://a/best", "audio/mp4; codecs=\"mp4a.40.2\"", 0, 131000))
+        val opts = LinkExtractor.youtubeOptions(muxed, adaptive, StreamHeaders.default())
+        assertEquals("https://v/mux720", opts[0].url)
+        assertEquals(null, opts[0].companionUrl)
+    }
+
+    @Test fun youtubeNoPairableAudioLabelledNoSound() {
+        val adaptive = listOf(
+            LinkExtractor.YtFormat("https://v/720", "video/mp4; codecs=\"avc1.64001F\"", 720, 410000, "720p"),
+            LinkExtractor.YtFormat("https://a/opus", "audio/webm; codecs=\"opus\"", 0, 160000))
+        val opts = LinkExtractor.youtubeOptions(emptyList(), adaptive, StreamHeaders.default())
+        assertEquals("Normal \u00b7 720p (no sound)", opts[0].label)
+        assertEquals(null, opts[0].companionUrl)
+        assertEquals("Audio only", opts[1].label)
+    }
+
+    @Test fun youtubeErrorsPlainNeverBareUrl() {
+        val bot = LinkExtractor.youtubeError("LOGIN_REQUIRED",
+            "Sign in to confirm you\u2019re not a bot", null)
+        assertTrue(bot.contains("bot-checking"))
+        val http = LinkExtractor.youtubeError(null, null, 400)
+        assertTrue(http.contains("HTTP 400"))
+        for (msg in listOf(bot, http,
+            LinkExtractor.youtubeError("UNPLAYABLE", null, null),
+            LinkExtractor.youtubeError(null, null, null)))
+            assertTrue(!msg.contains("youtubei") && !msg.contains("http"))
+    }
 }

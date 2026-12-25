@@ -481,7 +481,7 @@ class MainActivity : Activity() {
     private fun prefs() = getSharedPreferences("grab", MODE_PRIVATE)
     private fun appVersion(): String = runCatching {
         packageManager.getPackageInfo(packageName, 0).versionName
-    }.getOrNull() ?: "1.3"
+    }.getOrNull() ?: "1.4"
 
     private fun showSettings() {
         pillSheet("Settings",
@@ -690,7 +690,8 @@ class MainActivity : Activity() {
                                     headers = opt.headers,
                                     sourceUrl = result.sourceUrl.ifBlank { url },
                                     optionLabel = opt.label,
-                                    audioOnly = opt.audioOnly)
+                                    audioOnly = opt.audioOnly,
+                                    companionUrl = opt.companionUrl)
                                 setStatus("Downloading: ${opt.label}")
                                 render()
                             }
