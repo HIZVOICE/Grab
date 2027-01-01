@@ -454,6 +454,9 @@ object LinkExtractor {
                 val out = java.io.ByteArrayOutputStream()
                 while (out.size() < 6_000_000) {
                     val n = input.read(buf); if (n < 0) break
+                    // V1.6: page bytes count toward the daily
+                    // limit too (streams count in Engine segments).
+                    GrabEngine.accountBytes(n.toLong())
                     out.write(buf, 0, n)
                 }
                 String(out.toByteArray(), Charsets.UTF_8)

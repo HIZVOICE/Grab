@@ -285,6 +285,10 @@ class TorrentEngine(
     private val stagingDir: File,
     private val paused: AtomicBoolean,
     private val cancelled: AtomicBoolean,
+    // V1.6: every peer byte (piece blocks + magnet metadata)
+    // counts toward the daily limit and paces against the
+    // shared speed cap, same as HTTP segments.
+    private val onBytes: (Long) -> Unit = {},
     private val onProgress: (downloaded: Long, total: Long, peers: Int, status: String) -> Unit
 ) {
     @Volatile var meta: TorrentMeta? = metaIn; private set
@@ -391,6 +395,7 @@ class TorrentEngine(
                 if (len == 0) continue
                 val id = input.read()
                 val payload = ByteArray(len - 1); input.readFully(payload)
+                onBytes(payload.size.toLong())
                 if (id != 20 || payload.isEmpty()) continue
                 val extId = payload[0].toInt()
                 if (extId == 0) {
@@ -449,6 +454,7 @@ class TorrentEngine(
                     if (len == 0) continue // keep-alive
                     val id = input.read()
                     val payload = ByteArray(len - 1); input.readFully(payload)
+                    if (id == 7) onBytes(payload.size.toLong())
                     when (id) {
                         0 -> choked = true
                         1 -> {

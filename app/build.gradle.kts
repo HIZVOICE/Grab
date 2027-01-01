@@ -11,8 +11,8 @@ android {
         applicationId = "com.hizvoice.grab"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 7
+        versionName = "1.6"
         // No native libs shipped (pure Kotlin engine incl. torrent),
         // so the APK is tiny and runs on any ABI; arm64 is the target.
     }

@@ -47,6 +47,7 @@ class MainActivity : Activity() {
     private lateinit var listBox: LinearLayout
     private lateinit var linkField: EditText
     private lateinit var statusLine: TextView
+    private lateinit var usageLine: TextView
     private lateinit var circle: ProgressCircle
     private var glass = false
 
@@ -288,8 +289,15 @@ class MainActivity : Activity() {
 
         column.addView(TextView(this).apply {
             text = "Paste or share any link — video, file, magnet, .torrent. Saves to Download/Grab."
-            textSize = 13f; setTextColor(textDim); setPadding(dp(16), 0, dp(16), dp(8))
+            textSize = 13f; setTextColor(textDim); setPadding(dp(16), 0, dp(16), dp(2))
         })
+
+        // V1.6 today usage + active limits, always visible.
+        usageLine = TextView(this).apply {
+            textSize = 12.5f; setTextColor(textDim)
+            setPadding(dp(16), 0, dp(16), dp(8))
+        }
+        column.addView(usageLine)
 
         // Link field
         val fieldCard = cardBox().apply {
@@ -382,6 +390,18 @@ class MainActivity : Activity() {
     // ---------- Rendering ----------
     private fun render() {
         if (!::listBox.isInitialized) return
+        if (::usageLine.isInitialized) {
+            val sb = StringBuilder("Today: ${fmtSize(GrabEngine.dailyUsedBytes())}")
+            if (GrabEngine.dailyLimitBytes() > 0)
+                sb.append(" / ${LimitOptions.dailyLabel(GrabEngine.dailyLimitBytes())}")
+            if (GrabEngine.speedLimitBps() > 0)
+                sb.append(" · Speed limit ${LimitOptions.speedLabel(GrabEngine.speedLimitBps())}")
+            if (GrabEngine.dailyLimitReached())
+                sb.append(" · Daily limit reached — Resume overrides today")
+            usageLine.text = sb.toString()
+            usageLine.setTextColor(
+                if (GrabEngine.dailyLimitReached()) danger else textDim)
+        }
         listBox.removeAllViews()
         val tasks = synchronized(GrabEngine.tasks) { GrabEngine.tasks.toList() }
         if (tasks.isEmpty()) {
@@ -481,7 +501,7 @@ class MainActivity : Activity() {
     private fun prefs() = getSharedPreferences("grab", MODE_PRIVATE)
     private fun appVersion(): String = runCatching {
         packageManager.getPackageInfo(packageName, 0).versionName
-    }.getOrNull() ?: "1.5"
+    }.getOrNull() ?: "1.6"
 
     private fun showSettings() {
         pillSheet("Settings",
@@ -495,6 +515,17 @@ class MainActivity : Activity() {
                     GrabEngine.updateWifiOnly(!GrabEngine.wifiOnly)
                     toast(if (GrabEngine.wifiOnly) "Downloads wait for Wi-Fi"
                           else "Downloads use any connection")
+                },
+                SheetAction(
+                    "Speed limit — " +
+                        LimitOptions.speedLabel(GrabEngine.speedLimitBps())) {
+                    showSpeedLimitPicker()
+                },
+                SheetAction(
+                    "Daily data limit — " +
+                        LimitOptions.dailyLabel(GrabEngine.dailyLimitBytes()) +
+                        " (today ${fmtSize(GrabEngine.dailyUsedBytes())})") {
+                    showDailyLimitPicker()
                 },
                 SheetAction("Theme — Classic", filled = !glass) {
                     if (glass) { setGlass(false) } else showSettings()
@@ -513,6 +544,41 @@ class MainActivity : Activity() {
                     checkUpdates(manual = true)
                 }
             )
+        }
+    }
+
+    private fun showSpeedLimitPicker() {
+        pillSheet("Speed limit",
+            "Total cap across all downloads. Applies live to " +
+            "downloads already running.",
+            cancelLabel = "Back") {
+            LimitOptions.speedBps.mapIndexed { i, bps ->
+                SheetAction(LimitOptions.speedLabels[i],
+                    filled = GrabEngine.speedLimitBps() == bps) {
+                    GrabEngine.setSpeedLimit(bps)
+                    toast(if (bps == 0L) "Speed limit off"
+                          else "Speed limit ${LimitOptions.speedLabels[i]}")
+                    render(); showSettings()
+                }
+            }
+        }
+    }
+
+    private fun showDailyLimitPicker() {
+        pillSheet("Daily data limit",
+            "Today so far: ${fmtSize(GrabEngine.dailyUsedBytes())}. " +
+            "When the limit is hit downloads pause; Resume " +
+            "overrides for today, or wait for the midnight reset.",
+            cancelLabel = "Back") {
+            LimitOptions.dailyBytes.mapIndexed { i, bytes ->
+                SheetAction(LimitOptions.dailyLabels[i],
+                    filled = GrabEngine.dailyLimitBytes() == bytes) {
+                    GrabEngine.setDailyLimit(bytes)
+                    toast(if (bytes == 0L) "Daily limit off"
+                          else "Daily limit ${LimitOptions.dailyLabels[i]}")
+                    render(); showSettings()
+                }
+            }
         }
     }
 

@@ -247,4 +247,77 @@ class GrabTest {
             LinkExtractor.youtubeError(null, null, null)))
             assertTrue(!msg.contains("youtubei") && !msg.contains("http"))
     }
+
+    @Test fun speedLimitOffNeverWaits() {
+        val r = RateLimiter { 0L }
+        assertEquals(0L, r.reserve(10_000_000L))
+        assertEquals(0L, r.reserve(0L))
+    }
+
+    @Test fun speedLimitAggregateSchedule() {
+        // 100 KB/s cap, frozen clock: four 64 KiB segment reads
+        // share ONE schedule, so waits grow by 65536*1000/102400
+        // = 640 ms each — aggregate 100 KB/s, not 4x that.
+        var now = 0L
+        val r = RateLimiter { now }
+        r.limitBps = 100L * 1024
+        assertEquals(0L, r.reserve(64L * 1024))
+        assertEquals(640L, r.reserve(64L * 1024))
+        assertEquals(1280L, r.reserve(64L * 1024))
+        assertEquals(1920L, r.reserve(64L * 1024))
+        // Time passing drains the schedule.
+        now = 2560L
+        assertEquals(0L, r.reserve(64L * 1024))
+        // Live change: raising the cap + reset drops booked wait.
+        r.limitBps = 2L * 1024 * 1024; r.reset()
+        assertEquals(0L, r.reserve(64L * 1024))
+        // Small torrent block still books ceil time at low cap.
+        val r2 = RateLimiter { 0L }; r2.limitBps = 100L * 1024
+        r2.reserve(16384L)
+        assertEquals(160L, r2.reserve(16384L))
+    }
+
+    @Test fun dailyCounterCrossingFiresOnce() {
+        val d = DailyCounter()
+        d.limitBytes = 100L * 1024 * 1024
+        assertTrue(!d.add(50L * 1024 * 1024, "20270101"))
+        assertTrue(!d.isReached("20270101"))
+        assertTrue(d.add(50L * 1024 * 1024, "20270101")) // crossing
+        assertTrue(d.isReached("20270101"))
+        assertTrue(!d.add(1024L, "20270101")) // no second fire
+        assertEquals(100L * 1024 * 1024 + 1024L, d.usedBytes)
+    }
+
+    @Test fun dailyCounterOverrideAndMidnightReset() {
+        val d = DailyCounter()
+        d.limitBytes = 1000L
+        assertTrue(d.add(1000L, "20270101"))
+        d.overrideToday("20270101") // manual Resume
+        assertTrue(!d.isReached("20270101"))
+        assertTrue(!d.add(5000L, "20270101")) // override holds today
+        // Midnight: usage resets, override clears, limit re-arms.
+        assertTrue(d.rollover("20270102"))
+        assertEquals(0L, d.usedBytes)
+        assertTrue(!d.isReached("20270102"))
+        assertTrue(d.add(1000L, "20270102"))
+        assertTrue(d.isReached("20270102"))
+    }
+
+    @Test fun dailyLimitOffNeverReached() {
+        val d = DailyCounter()
+        assertTrue(!d.add(5L * 1024 * 1024 * 1024, "20270101"))
+        assertTrue(!d.isReached("20270101"))
+        assertEquals(5L * 1024 * 1024 * 1024, d.usedBytes) // still counted
+    }
+
+    @Test fun limitOptionsLabels() {
+        assertEquals("Off", LimitOptions.speedLabel(0L))
+        assertEquals("100 KB/s", LimitOptions.speedLabel(100L * 1024))
+        assertEquals("2 MB/s", LimitOptions.speedLabel(2L * 1024 * 1024))
+        assertEquals("Off", LimitOptions.dailyLabel(0L))
+        assertEquals("100 MB", LimitOptions.dailyLabel(100L * 1024 * 1024))
+        assertEquals("2 GB", LimitOptions.dailyLabel(2L * 1024 * 1024 * 1024))
+        assertEquals(LimitOptions.speedBps.size, LimitOptions.speedLabels.size)
+        assertEquals(LimitOptions.dailyBytes.size, LimitOptions.dailyLabels.size)
+    }
 }

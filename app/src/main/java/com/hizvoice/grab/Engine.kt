@@ -72,6 +72,9 @@ class GrabTask(
     @Volatile var sha256: String? = null
     val paused = AtomicBoolean(false)
     val cancelled = AtomicBoolean(false)
+    // V1.6: paused by the daily data limit (not by hand), so the
+    // status can say why and Resume knows it overrides today.
+    @Volatile var dailyPaused: Boolean = false
     // segment progress for HTTP resume (byte offsets reached per segment)
     @Volatile var segments: LongArray = LongArray(0)
     @Volatile var segmentCount: Int = 0
@@ -99,6 +102,120 @@ object GrabEngine {
     val tasks = mutableListOf<GrabTask>()
     @Volatile var listener: (() -> Unit)? = null
     @Volatile var wifiOnly: Boolean = false
+    // V1.6 speed + daily data limits. One shared limiter/counter
+    // for every surface: HTTP segments (primary + companion),
+    // torrent peer blocks, extractor streams (same HTTP path).
+    val rateLimiter = RateLimiter()
+    val dailyCounter = DailyCounter()
+    private var lastDailyPersistBytes = 0L
+
+    fun todayKey(): String {
+        val c = java.util.Calendar.getInstance()
+        return "%04d%02d%02d".format(c.get(java.util.Calendar.YEAR),
+            c.get(java.util.Calendar.MONTH) + 1,
+            c.get(java.util.Calendar.DAY_OF_MONTH))
+    }
+    fun speedLimitBps(): Long = rateLimiter.limitBps
+    fun dailyLimitBytes(): Long = dailyCounter.limitBytes
+    fun dailyUsedBytes(): Long {
+        dailyCounter.rollover(todayKey()); return dailyCounter.usedBytes
+    }
+    fun dailyLimitReached(): Boolean = dailyCounter.isReached(todayKey())
+
+    fun setSpeedLimit(bps: Long) {
+        rateLimiter.limitBps = bps
+        rateLimiter.reset() // new cap applies live, no inherited wait
+        persistLimits(); notifyUi()
+    }
+    fun setDailyLimit(bytes: Long) {
+        dailyCounter.limitBytes = bytes
+        persistLimits()
+        if (dailyCounter.isReached(todayKey())) pauseAllForDailyLimit()
+        else {
+            // Raised/Off: daily-paused tasks stay paused for a
+            // manual Resume, but the stale reason clears.
+            synchronized(tasks) { for (t in tasks) if (t.dailyPaused) {
+                t.dailyPaused = false; t.status = "Paused (tap Resume)" } }
+            persist()
+        }
+        notifyUi()
+    }
+
+    /**
+     * Pace [bytes] against the speed cap, sleeping in short
+     * chunks so Pause/Cancel/daily-pause interrupt the wait.
+     * Called BEFORE an HTTP read (bytes about to flow) and AFTER
+     * a torrent block lands (socket already delivered it; the
+     * wait delays the next block, closing the TCP window).
+     */
+    fun throttle(bytes: Long, stop: () -> Boolean) {
+        var wait = rateLimiter.reserve(bytes)
+        while (wait > 0 && !stop()) {
+            val chunk = minOf(wait, 100L)
+            Thread.sleep(chunk); wait -= chunk
+        }
+    }
+
+    /** Count downloaded bytes toward today; crossing the daily
+     *  cap pauses everything once, with a notification. */
+    fun accountBytes(bytes: Long) {
+        if (bytes <= 0) return
+        val crossed = dailyCounter.add(bytes, todayKey())
+        if (crossed) { persistLimits(); pauseAllForDailyLimit(); return }
+        // Persist the counter at most every 1 MiB so a kill loses
+        // little, without writing prefs on every 64 KiB read.
+        if (dailyCounter.usedBytes - lastDailyPersistBytes >= 1024 * 1024) {
+            lastDailyPersistBytes = dailyCounter.usedBytes
+            persistLimits(); notifyUi()
+        }
+    }
+
+    private fun pauseAllForDailyLimit() {
+        var pausedAny = false
+        synchronized(tasks) {
+            for (t in tasks) {
+                if (t.state == TaskState.RUNNING || t.state == TaskState.QUEUED) {
+                    t.paused.set(true); t.dailyPaused = true
+                    t.state = TaskState.PAUSED
+                    t.status = "Daily limit reached — tap Resume to override today"
+                    t.speedBps = 0; pausedAny = true
+                }
+            }
+        }
+        persist(); notifyUi()
+        if (pausedAny) notifyDailyLimit()
+    }
+
+    private fun notifyDailyLimit() {
+        if (!::app.isInitialized) return
+        runCatching {
+            val channelId = "grab_downloads"
+            val nm = app.getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(
+                NotificationChannel(channelId, "Grab downloads",
+                    NotificationManager.IMPORTANCE_LOW))
+            val open = PendingIntent.getActivity(app, 2,
+                Intent(app, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            nm.notify(2, Notification.Builder(app, channelId)
+                .setContentTitle("Grab — daily limit reached")
+                .setContentText("Downloads paused. Resume in Grab to override today, " +
+                    "or wait for the midnight reset.")
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentIntent(open).setAutoCancel(true).build())
+        }
+    }
+
+    private fun persistLimits() {
+        if (!::app.isInitialized) return
+        prefs().edit()
+            .putLong("speedLimitBps", rateLimiter.limitBps)
+            .putLong("dailyLimitBytes", dailyCounter.limitBytes)
+            .putLong("dailyUsedBytes", dailyCounter.usedBytes)
+            .putString("dailyDayKey", dailyCounter.dayKey)
+            .putString("dailyOverrideDayKey", dailyCounter.overrideDayKey)
+            .apply()
+    }
     private lateinit var app: Context
     private val pool = Executors.newFixedThreadPool(2) // queue: max 2 at once
     private var restored = false
@@ -153,6 +270,14 @@ object GrabEngine {
     }
     fun resume(t: GrabTask) {
         if (t.state == TaskState.PAUSED || t.state == TaskState.FAILED) {
+            // V1.6: manual Resume after a daily-limit pause
+            // overrides the cap for today only; tomorrow it
+            // re-arms. After midnight the counter has reset, so
+            // isReached is false and no override is recorded.
+            if (dailyCounter.isReached(todayKey())) {
+                dailyCounter.overrideToday(todayKey()); persistLimits()
+            }
+            t.dailyPaused = false
             t.paused.set(false); t.cancelled.set(false); t.error = null
             t.state = TaskState.QUEUED; t.status = "Queued"
             persist(); notifyUi(); startService()
@@ -179,6 +304,11 @@ object GrabEngine {
 
     private fun runTask(t: GrabTask) {
         if (t.cancelled.get()) return
+        if (dailyCounter.isReached(todayKey())) {
+            t.state = TaskState.PAUSED; t.paused.set(true); t.dailyPaused = true
+            t.status = "Daily limit reached — tap Resume to override today"
+            persist(); notifyUi(); return
+        }
         if (wifiOnly && !onWifi()) {
             t.state = TaskState.PAUSED; t.paused.set(true)
             t.status = "Waiting for Wi-Fi (Wi-Fi only is on)"; persist(); notifyUi(); return
@@ -675,8 +805,15 @@ object GrabEngine {
                         if (t.cancelled.get() || t.paused.get()) break
                         val want = minOf(buf.size.toLong(), readEnd - pos).toInt()
                         if (want <= 0) break
+                        // V1.6: pace before the read (shared cap
+                        // across segments/tasks; companion audio
+                        // uses this same path), count after it.
+                        throttle(want.toLong()) {
+                            t.cancelled.get() || t.paused.get() }
+                        if (t.cancelled.get() || t.paused.get()) break
                         val n = input.read(buf, 0, want)
                         if (n < 0) break
+                        accountBytes(n.toLong())
                         raf.write(buf, 0, n)
                         pos += n
                         segments[seg] = pos - segStart
@@ -753,7 +890,8 @@ object GrabEngine {
             meta = null; magnet = TorrentParse.parseMagnet(t.url)
         }
         var lastBytes = 0L; var lastTime = System.currentTimeMillis()
-        val engine = TorrentEngine(meta, magnet, dir, t.paused, t.cancelled) { done, total, peers, status ->
+        val engine = TorrentEngine(meta, magnet, dir, t.paused, t.cancelled,
+            onBytes = { n -> accountBytes(n); throttle(n) { t.cancelled.get() || t.paused.get() } }) { done, total, peers, status ->
             t.downloaded = done; if (total > 0) t.total = total
             val now = System.currentTimeMillis()
             if (now - lastTime >= 1000) {
@@ -863,11 +1001,25 @@ object GrabEngine {
             }
         }
         prefs().edit().putString("tasks", arr.toString())
-            .putBoolean("wifiOnly", wifiOnly).apply()
+            .putBoolean("wifiOnly", wifiOnly)
+            .putLong("speedLimitBps", rateLimiter.limitBps)
+            .putLong("dailyLimitBytes", dailyCounter.limitBytes)
+            .putLong("dailyUsedBytes", dailyCounter.usedBytes)
+            .putString("dailyDayKey", dailyCounter.dayKey)
+            .putString("dailyOverrideDayKey", dailyCounter.overrideDayKey)
+            .apply()
     }
 
     private fun restore() {
         wifiOnly = prefs().getBoolean("wifiOnly", false)
+        rateLimiter.limitBps = prefs().getLong("speedLimitBps", 0L)
+        dailyCounter.limitBytes = prefs().getLong("dailyLimitBytes", 0L)
+        dailyCounter.usedBytes = prefs().getLong("dailyUsedBytes", 0L)
+        dailyCounter.dayKey = prefs().getString("dailyDayKey", "") ?: ""
+        dailyCounter.overrideDayKey =
+            prefs().getString("dailyOverrideDayKey", "") ?: ""
+        dailyCounter.rollover(todayKey()) // midnight reset on launch
+        lastDailyPersistBytes = dailyCounter.usedBytes
         val raw = prefs().getString("tasks", null) ?: return
         runCatching {
             val arr = JSONArray(raw)
