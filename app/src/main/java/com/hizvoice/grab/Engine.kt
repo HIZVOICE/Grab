@@ -78,6 +78,11 @@ class GrabTask(
     // segment progress for HTTP resume (byte offsets reached per segment)
     @Volatile var segments: LongArray = LongArray(0)
     @Volatile var segmentCount: Int = 0
+    // V1.7 work-stealing ranges (flat start/end/pos triples,
+    // RangePlanner.encode). Empty = fresh or pre-V1.7 partial;
+    // pre-V1.7 segments above migrate on resume.
+    @Volatile var rangesFlat: LongArray = LongArray(0)
+    @Volatile var companionRangesFlat: LongArray = LongArray(0)
     // V1.2: page identity (UA/Referer/cookies/Accept) captured at
     // extraction; replayed on probe, every segment, resume, retry.
     // Persisted with the task so pause/app-restart keep it.
@@ -388,9 +393,10 @@ object GrabEngine {
         t.companionUrl = opt.companionUrl
         t.headers = opt.headers
         t.optionLabel = opt.label
-        t.segments = LongArray(0); t.segmentCount = 0
+        t.segments = LongArray(0); t.segmentCount = 0; t.rangesFlat = LongArray(0)
         t.downloaded = 0; t.total = 0
         t.companionSegments = LongArray(0); t.companionSegmentCount = 0
+        t.companionRangesFlat = LongArray(0)
         t.companionDownloaded = 0; t.companionTotal = 0; t.videoTotal = 0
         runCatching { partFile(t).delete() }
         runCatching { companionPartFile(t).delete() }
@@ -401,19 +407,22 @@ object GrabEngine {
 
     /**
      * Download one stream part (primary or companion audio) with
-     * segment resume. [segments] is mutated in place so the task's
-     * persisted array stays live; [progressOffset] is bytes already
-     * counted from the other part, for one combined progress bar.
-     * Returns (total, mime).
+     * V1.7 work-stealing ranges. [companion] selects which of the
+     * task's persisted range sets this part owns; [progressOffset]
+     * is bytes already counted from the other part, for one
+     * combined progress bar. Direct HTTP gets up to 8 workers;
+     * extractor streams (sourceUrl set) keep the proven 4 — the
+     * signed-CDN/PO-token path (4 MiB chunk cap, refusal heal)
+     * is unchanged either way. Returns (total, mime).
      */
     private fun downloadPart(
-        t: GrabTask, url: String, part: File, segments: LongArray,
-        segmentCount: Int, knownTotal: Long, progressOffset: Long,
+        t: GrabTask, url: String, part: File, companion: Boolean,
+        knownTotal: Long, progressOffset: Long,
         allowRefresh: Boolean, label: String
     ): PartResult {
         var probeResult: Probe? = null
         var refreshed = false
-        var currentUrl = url
+        val currentUrl = url
         while (true) {
             var pr = runCatching { probe(t, currentUrl, useRange = true, knownTotal) }.getOrNull()
             if (pr != null && pr.code in setOf(400, 401, 403, 405, 410, 416)) {
@@ -436,47 +445,103 @@ object GrabEngine {
                 " — the stream link may have expired; re-share the page link to Grab"
             else " — the link may have expired or need login")
         val total = pr?.total ?: knownTotal
-        val ranges = pr?.ranges ?: false
+        val rangesSupported = pr?.ranges ?: false
         if (!part.exists()) { part.parentFile?.mkdirs(); part.createNewFile() }
         if (total > 0) RandomAccessFile(part, "rw").use { if (it.length() < total) it.setLength(total) }
 
-        var segCount = segmentCount
-        if ((!ranges || total == 0L) && segCount > 1) {
-            // Server will not range: one stream only. Bytes already
-            // fetched in later segments cannot be trusted as a
-            // prefix, so restart this part cleanly.
-            if (segments.drop(1).any { it > 0 }) {
-                segments.fill(0)
-                runCatching { RandomAccessFile(part, "rw").use { it.setLength(0) } }
+        val maxWorkers = if (t.sourceUrl != null) 4 else 8
+        // Resolve this part's ranges: V1.7 saved ranges first,
+        // else migrate a V1.6 equal-segment partial, else fresh.
+        // Invalid/mismatched saved state restarts cleanly —
+        // never guesses byte positions.
+        val savedFlat = if (companion) t.companionRangesFlat else t.rangesFlat
+        val savedSegs = if (companion) t.companionSegments else t.segments
+        val savedSegCount = if (companion) t.companionSegmentCount else t.segmentCount
+        var ranges: MutableList<SegRange>
+        var workers: Int
+        if (!rangesSupported || total == 0L) {
+            // Server will not range (or length unknown): one
+            // stream only, exactly as before. A multi-segment
+            // partial cannot be trusted as a prefix — restart.
+            val prefix = when {
+                savedFlat.size == 3 && savedFlat[0] == 0L ->
+                    // Single saved range (incl. unknown-length
+                    // streams whose end was Long.MAX_VALUE).
+                    savedFlat[2].coerceAtLeast(0)
+                savedFlat.isNotEmpty() && total > 0 ->
+                    RangePlanner.decode(savedFlat, total)
+                        ?.takeIf { it.size == 1 }?.first()?.pos ?: 0L
+                savedSegCount == 1 && savedSegs.size == 1 -> savedSegs[0]
+                else -> 0L
             }
-            segCount = 1
+            if (prefix == 0L && (savedSegs.any { it > 0 } || savedFlat.isNotEmpty()))
+                runCatching { RandomAccessFile(part, "rw").use { it.setLength(0) } }
+            val end = if (total > 0) total else Long.MAX_VALUE
+            ranges = mutableListOf(SegRange(0, end, prefix.coerceAtMost(end)))
+            workers = 1
+        } else {
+            ranges = RangePlanner.decode(savedFlat, total)
+                ?: RangePlanner.migrate(total, savedSegCount, savedSegs)
+                ?: RangePlanner.initial(total,
+                    RangePlanner.segmentCount(total, maxWorkers))
+            workers = RangePlanner.segmentCount(total, maxWorkers)
+            // A migrated 4-range V1.6 partial on direct HTTP:
+            // idle workers 5-8 steal at once, no byte lost.
         }
-        val counter = AtomicLong(segments.take(segCount).sum())
+        val rangeLock = Any()
+        fun snapshotToTask() {
+            synchronized(rangeLock) {
+                val flat = RangePlanner.encode(ranges)
+                val segs = LongArray(ranges.size) { ranges[it].doneBytes }
+                if (companion) {
+                    t.companionRangesFlat = flat
+                    t.companionSegments = segs
+                    t.companionSegmentCount = ranges.size
+                    t.companionDownloaded = segs.sum()
+                } else {
+                    t.rangesFlat = flat
+                    t.segments = segs
+                    t.segmentCount = ranges.size
+                }
+            }
+        }
+        snapshotToTask()
+        val counter = AtomicLong(RangePlanner.downloaded(ranges))
         t.downloaded = progressOffset + counter.get()
         val speedTracker = SpeedTracker { bps -> t.speedBps = bps; notifyUi() }
         val errors = mutableListOf<Exception>()
-        val threads = (0 until segCount).map { seg ->
+        val abort = AtomicBoolean(false)
+        val threads = (0 until workers).map {
             Thread {
                 try {
-                    downloadSegment(t, currentUrl, part, seg, segCount, total, ranges,
-                        counter, speedTracker, segments, progressOffset)
-                } catch (e: Exception) { synchronized(errors) { errors += e } }
+                    while (!t.cancelled.get() && !t.paused.get() && !abort.get()) {
+                        val range = synchronized(rangeLock) {
+                            RangePlanner.claimOrSteal(ranges)
+                        } ?: break
+                        try {
+                            downloadRange(t, currentUrl, part, range, total,
+                                rangesSupported, workers, counter, speedTracker,
+                                progressOffset, abort, ::snapshotToTask)
+                        } finally {
+                            synchronized(rangeLock) { range.claimed = false }
+                            snapshotToTask()
+                        }
+                    }
+                } catch (e: Exception) {
+                    abort.set(true)
+                    synchronized(errors) { errors += e }
+                }
             }.apply { start() }
         }
         threads.forEach { it.join() }
+        snapshotToTask(); persist()
         if (t.cancelled.get()) throw InterruptedException("Cancelled")
         if (errors.isNotEmpty()) {
-            // V1.5 segment-refusal auto-heal. The probe above
-            // (bytes=0-0) SUCCEEDS on a PO-token-capped YouTube
-            // URL — only ranges past 1 MiB 403 — so probe-time
-            // refresh never fired and old failed tasks looped
-            // 403 on every Resume. If a segment was refused
-            // (401/403/410) and the task still knows its page
-            // link, re-extract once for fresh URLs and restart
-            // via the existing StreamRefreshedException path.
-            // allowRefresh is switched off for that restart
-            // (runHttp), so this can never refresh-loop; if the
-            // refresh itself fails, the original refusal stands.
+            // V1.5 segment-refusal auto-heal (unchanged): probe
+            // succeeds on a PO-token-capped URL, ranges past
+            // 1 MiB 403. Re-extract once, restart via
+            // StreamRefreshedException; allowRefresh off on the
+            // restart so it can never refresh-loop.
             val refusal = errors.filterIsInstance<HttpRefusalException>()
                 .firstOrNull()
             if (refusal != null && allowRefresh && !refreshed &&
@@ -502,9 +567,6 @@ object GrabEngine {
     private class HttpRefusalException(val code: Int, message: String) :
         Exception(message)
 
-    private fun segCountFor(total: Long, rangesHint: Boolean = true): Int =
-        if (rangesHint && total > 2_000_000) 4 else 1
-
     private fun runHttp(t: GrabTask) {
         // A refused extracted stream re-extracts once (fresh signed
         // URLs for BOTH parts) and restarts cleanly. The restart
@@ -522,18 +584,16 @@ object GrabEngine {
         val part = partFile(t)
         val companion = t.companionUrl
         if (companion == null) {
-            // Single stream: original V1.3 path.
-            if (t.segmentCount == 0 || t.segments.size != t.segmentCount) {
-                // Probe first to size segments like before.
-                val pr = runCatching { probe(t, t.url, useRange = true, t.total) }.getOrNull()
-                val total0 = pr?.total ?: t.total
-                val sc = segCountFor(total0, pr?.ranges ?: false)
-                t.segmentCount = sc; t.segments = LongArray(sc)
-                if (sc == 1 && part.exists()) t.segments[0] = part.length()
-                if (total0 > 0) t.total = total0
+            // Single stream part; downloadPart probes and
+            // resolves/migrates ranges itself. A lone .part file
+            // with no saved state (very old task) resumes as a
+            // single-range prefix.
+            if (t.rangesFlat.isEmpty() && t.segmentCount == 0 &&
+                part.exists() && part.length() > 0 && t.downloaded > 0) {
+                t.segmentCount = 1; t.segments = longArrayOf(part.length())
             }
-            val res = downloadPart(t, t.url, part, t.segments,
-                t.segmentCount, t.total, 0, allowRefresh = allowRefresh, label = "video")
+            val res = downloadPart(t, t.url, part, companion = false,
+                t.total, 0, allowRefresh = allowRefresh, label = "video")
             val total = res.total; val mime = res.mime
             if (res.dispositionName != null && t.fileName.startsWith("download")) {
                 t.fileName = DownloadNaming.sanitizeTitle(
@@ -576,25 +636,13 @@ object GrabEngine {
         val videoTotal = t.videoTotal
         val audioTotal = t.companionTotal
         if (videoTotal > 0 && audioTotal > 0) t.total = videoTotal + audioTotal
-        if (t.segmentCount == 0 || t.segments.size != t.segmentCount) {
-            val sc = segCountFor(videoTotal)
-            t.segmentCount = sc; t.segments = LongArray(sc)
-            if (sc == 1 && part.exists() && part.length() <= videoTotal)
-                t.segments[0] = part.length()
-        }
-        if (t.companionSegmentCount == 0 ||
-            t.companionSegments.size != t.companionSegmentCount) {
-            val sc = segCountFor(audioTotal)
-            t.companionSegmentCount = sc; t.companionSegments = LongArray(sc)
-            if (sc == 1 && audioPart.exists() && audioPart.length() <= audioTotal)
-                t.companionSegments[0] = audioPart.length()
-        }
+        // Range sizing/migration happens inside downloadPart.
         val videoDone = videoTotal > 0 && t.segments.sum() >= videoTotal &&
             part.exists() && part.length() >= videoTotal
         if (!videoDone) {
             t.status = "Downloading video"; notifyUi()
-            val res = downloadPart(t, t.url, part, t.segments,
-                t.segmentCount, videoTotal, 0, allowRefresh = allowRefresh, label = "video")
+            val res = downloadPart(t, t.url, part, companion = false,
+                videoTotal, 0, allowRefresh = allowRefresh, label = "video")
             if (res.total > 0) {
                 t.videoTotal = res.total
                 if (t.companionTotal > 0) t.total = res.total + t.companionTotal
@@ -606,8 +654,8 @@ object GrabEngine {
             audioPart.exists() && audioPart.length() >= audioTotal
         if (!audioDone) {
             t.status = "Downloading audio"; notifyUi()
-            val res = downloadPart(t, companion, audioPart, t.companionSegments,
-                t.companionSegmentCount, audioTotal, t.videoTotal,
+            val res = downloadPart(t, companion, audioPart, companion = true,
+                audioTotal, t.videoTotal,
                 allowRefresh = allowRefresh, label = "audio")
             if (res.total > 0) {
                 t.companionTotal = res.total
@@ -724,42 +772,43 @@ object GrabEngine {
     }
 
 
-    private fun downloadSegment(
-        t: GrabTask, url: String, part: File, seg: Int, segCount: Int, total: Long,
-        ranges: Boolean, counter: AtomicLong, speed: SpeedTracker,
-        segments: LongArray, progressOffset: Long
+    /**
+     * Fetch one claimed [range]. Its end can SHRINK mid-flight
+     * when an idle worker steals the tail: every read/write is
+     * bounded by the current end, and an in-flight read that
+     * crosses a fresh split is truncated at the split (the
+     * thief re-fetches those bytes), so no byte is written or
+     * counted twice. Chunk cap (4 MiB), refusal typing, retry
+     * budget, speed limiter and daily counter are the proven
+     * V1.5/V1.6 mechanics, unchanged.
+     */
+    private fun downloadRange(
+        t: GrabTask, url: String, part: File, range: SegRange, total: Long,
+        rangesSupported: Boolean, workers: Int, counter: AtomicLong,
+        speed: SpeedTracker, progressOffset: Long, abort: AtomicBoolean,
+        snapshot: () -> Unit
     ) {
-        val segStart = if (total > 0) total * seg / segCount else 0
-        val segEnd = if (total > 0) (if (seg == segCount - 1) total else total * (seg + 1) / segCount) else Long.MAX_VALUE
-        var pos = segStart + segments[seg]
-        if (total > 0 && pos >= segEnd) return
         var attempt = 0
         while (true) {
-            if (t.cancelled.get() || t.paused.get()) return
+            if (t.cancelled.get() || t.paused.get() || abort.get()) return
+            if (range.isDone) return
             try {
-                // V1.5: cap every Range request at 4 MiB
-                // (DownloadChunks). A segment bigger than the cap
-                // is fetched as sequential chunks; finishing a
-                // chunk loops below without counting as a retry.
-                // Unknown total + single stream + resume offset
-                // still ranges, capped the same way. No-range is
-                // only for a fresh single stream the server would
-                // not range (ranges=false): there is nothing to
-                // chunk with if the server ignores Range anyway.
+                val pos = range.pos
+                // V1.5: cap every Range request at 4 MiB.
                 val chunkEnd = when {
-                    ranges && total > 0 ->
-                        DownloadChunks.endInclusive(pos, segEnd) + 1
-                    pos > 0 && segCount == 1 ->
-                        if (total > 0) DownloadChunks.endInclusive(pos, segEnd) + 1
+                    rangesSupported && total > 0 ->
+                        DownloadChunks.endInclusive(pos, range.end) + 1
+                    pos > 0 && workers == 1 ->
+                        if (total > 0) DownloadChunks.endInclusive(pos, range.end) + 1
                         else pos + DownloadChunks.MAX_BYTES
-                    else -> segEnd
+                    else -> range.end
                 }
-                val range = when {
-                    ranges && total > 0 -> "bytes=$pos-${chunkEnd - 1}"
-                    pos > 0 && segCount == 1 -> "bytes=$pos-${chunkEnd - 1}"
+                val rangeHeader = when {
+                    rangesSupported && total > 0 -> "bytes=$pos-${chunkEnd - 1}"
+                    pos > 0 && workers == 1 -> "bytes=$pos-${chunkEnd - 1}"
                     else -> null
                 }
-                val conn = open(t, url, range)
+                val conn = open(t, url, rangeHeader)
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     conn.disconnect()
@@ -767,80 +816,83 @@ object GrabEngine {
                         if (DownloadChunks.isRefusal(code) && t.sourceUrl != null)
                             " \u2014 tap Resume and Grab refreshes the stream from the page link"
                         else ""
-                    // A refused signed URL will not heal by
-                    // retrying it: fail this segment at once so
-                    // downloadPart can re-extract (401/403/410)
-                    // or report plainly, instead of burning the
-                    // retry budget on the same dead URL.
                     if (DownloadChunks.isRefusal(code))
                         throw HttpRefusalException(code, msg)
                     throw IllegalStateException(msg)
                 }
                 var readEnd = chunkEnd
-                if (range != null && code == 200) {
-                    // Server ignored Range and is sending from
-                    // byte 0. Single stream: restart from 0 and
-                    // read the whole body (chunk cap cannot apply
-                    // to a server that will not range; capping the
-                    // read would loop re-requesting the same
-                    // ignored range). Multi-segment: writing
-                    // byte-0 data at this segment's offset would
-                    // corrupt the file, so refuse honestly.
-                    if (segCount > 1) {
+                if (rangeHeader != null && code == 200) {
+                    // Server ignored Range, sending from byte 0.
+                    // Single stream: restart from 0, read whole
+                    // body. Multi-worker: byte-0 data at this
+                    // offset would corrupt — refuse honestly.
+                    if (workers > 1) {
                         conn.disconnect()
                         throw IllegalStateException(
                             "Server ignored the Range request (HTTP 200) " +
-                            "for segment ${seg + 1} \u2014 cannot download in parts from this link")
+                            "\u2014 cannot download in parts from this link")
                     }
-                    if (pos > segStart) {
-                        counter.addAndGet(-segments[seg]); segments[seg] = 0; pos = segStart
+                    if (range.pos > range.start) {
+                        counter.addAndGet(-range.doneBytes)
+                        range.pos = range.start
                     }
-                    readEnd = segEnd
+                    readEnd = range.end
                 }
                 val raf = RandomAccessFile(part, "rw")
-                raf.seek(pos)
+                raf.seek(range.pos)
                 conn.inputStream.use { input ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
-                        if (t.cancelled.get() || t.paused.get()) break
-                        val want = minOf(buf.size.toLong(), readEnd - pos).toInt()
+                        if (t.cancelled.get() || t.paused.get() || abort.get()) break
+                        // Bound by the CURRENT end: a steal may
+                        // have shrunk it since the chunk opened.
+                        val limit = minOf(readEnd, range.end)
+                        val want = minOf(buf.size.toLong(), limit - range.pos).toInt()
                         if (want <= 0) break
                         // V1.6: pace before the read (shared cap
-                        // across segments/tasks; companion audio
-                        // uses this same path), count after it.
+                        // across all workers/tasks), count after.
                         throttle(want.toLong()) {
-                            t.cancelled.get() || t.paused.get() }
-                        if (t.cancelled.get() || t.paused.get()) break
+                            t.cancelled.get() || t.paused.get() || abort.get() }
+                        if (t.cancelled.get() || t.paused.get() || abort.get()) break
                         val n = input.read(buf, 0, want)
                         if (n < 0) break
-                        accountBytes(n.toLong())
-                        raf.write(buf, 0, n)
-                        pos += n
-                        segments[seg] = pos - segStart
-                        t.downloaded = progressOffset + counter.addAndGet(n.toLong())
-                        speed.add(n)
-                        if (t.downloaded % (512 * 1024) < n) { persist(); notifyUi() }
+                        // A steal during the read shrank end:
+                        // keep only bytes before the split.
+                        val keep = minOf(n.toLong(),
+                            (range.end - range.pos).coerceAtLeast(0)).toInt()
+                        if (keep > 0) {
+                            accountBytes(keep.toLong())
+                            raf.write(buf, 0, keep)
+                            range.pos += keep
+                            t.downloaded = progressOffset + counter.addAndGet(keep.toLong())
+                            speed.add(keep)
+                            if (t.downloaded % (512 * 1024) < keep) {
+                                snapshot(); persist(); notifyUi()
+                            }
+                        }
+                        if (keep < n) break // split reached; re-claim/steal
                     }
                 }
                 raf.close(); conn.disconnect()
-                if (t.cancelled.get() || t.paused.get()) return
-                if (total > 0 && pos >= segEnd) return
-                if (range != null && code == 206 && pos >= chunkEnd) {
-                    // Chunk complete, segment not done: next chunk
-                    // straight away — no retry count, no
-                    // "Connection dropped", fresh retry budget.
+                if (t.cancelled.get() || t.paused.get() || abort.get()) return
+                if (range.isDone) return
+                if (rangeHeader != null && code == 206 && range.pos >= chunkEnd) {
+                    // Chunk complete, range not done: next chunk
+                    // straight away, fresh retry budget.
                     attempt = 0
                     continue
                 }
-                if (total == 0L) return // EOF on an unknown-length stream
+                if (total == 0L) return // EOF on unknown-length stream
+                if (range.pos >= minOf(readEnd, range.end) && range.end < readEnd)
+                    return // tail was stolen; worker loop re-claims
                 throw IllegalStateException("Connection dropped")
             } catch (e: HttpRefusalException) {
                 throw e
             } catch (e: Exception) {
-                if (t.cancelled.get() || t.paused.get()) return
+                if (t.cancelled.get() || t.paused.get() || abort.get()) return
                 attempt++
                 if (attempt >= 4) throw e
-                t.status = "Retrying segment ${seg + 1} ($attempt)"; notifyUi()
+                t.status = "Retrying part ($attempt)"; notifyUi()
                 Thread.sleep(1500L * attempt)
             }
         }
@@ -997,6 +1049,8 @@ object GrabEngine {
                     put("videoTotal", t.videoTotal)
                     put("segmentCount", t.segmentCount)
                     put("segments", JSONArray(t.segments.toList()))
+                    put("rangesFlat", JSONArray(t.rangesFlat.toList()))
+                    put("companionRangesFlat", JSONArray(t.companionRangesFlat.toList()))
                 })
             }
         }
@@ -1047,6 +1101,11 @@ object GrabEngine {
                 t.segmentCount = o.optInt("segmentCount")
                 val segs = o.optJSONArray("segments")
                 if (segs != null) t.segments = LongArray(segs.length()) { segs.optLong(it) }
+                val rf = o.optJSONArray("rangesFlat")
+                if (rf != null) t.rangesFlat = LongArray(rf.length()) { rf.optLong(it) }
+                val crf = o.optJSONArray("companionRangesFlat")
+                if (crf != null) t.companionRangesFlat =
+                    LongArray(crf.length()) { crf.optLong(it) }
                 t.status = when (t.state) {
                     TaskState.DONE -> "Done"; TaskState.PAUSED -> "Paused (tap Resume)"
                     TaskState.FAILED -> "Failed"; TaskState.CANCELLED -> "Cancelled"

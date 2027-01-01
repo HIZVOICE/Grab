@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_tag:
-        description: 'Publish GitHub release with this tag (e.g. v1.6); empty = build only'
+        description: 'Publish GitHub release with this tag (e.g. v1.7); empty = build only'
         required: false
         default: ''
 
@@ -46,23 +46,23 @@ jobs:
       - name: Package + verify Grab signing cert
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/Grab-V1.6.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/Grab-V1.6.apk | tee certs.txt
+          cp app/build/outputs/apk/release/app-release.apk dist/Grab-V1.7.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs dist/Grab-V1.7.apk | tee certs.txt
           grep -qi "5de89fd490c8a4708ee4bf7d1e88d10bce4bda9bbdaf6873957badeeb83e89b1" certs.txt || {
             echo "::error::APK is not signed with the Grab key - refusing to publish"; exit 1; }
-          sha256sum dist/Grab-V1.6.apk | tee dist/Grab-V1.6.apk.sha256
+          sha256sum dist/Grab-V1.7.apk | tee dist/Grab-V1.7.apk.sha256
           ls -la dist
       - uses: actions/upload-artifact@v4
         with:
-          name: Grab-V1.6
-          path: dist/Grab-V1.6.apk
+          name: Grab-V1.7
+          path: dist/Grab-V1.7.apk
       - name: Publish release (direct APK only, no zip)
         if: ${{ github.event.inputs.publish_tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ github.event.inputs.publish_tag }}"
-          SHA="$(cut -d' ' -f1 dist/Grab-V1.6.apk.sha256)"
-          NOTES="Grab V1.6 - speed limit + daily data limit (Settings): speed cap Off/100 KB/s/250 KB/s/500 KB/s/1 MB/s/2 MB/s applied live across HTTP segments, companion audio, torrent and extractor streams; daily limit Off/100 MB/250 MB/500 MB/1 GB/2 GB counts today usage (shown on main screen), pauses all downloads with a notification when hit, Resume overrides for today, resets at midnight. Defaults Off/Off. Grab-key signed, updates over V1.5. SHA-256: $SHA. Not phone-tested yet."
-          gh release create "$TAG" dist/Grab-V1.6.apk --title "Grab $TAG" --notes "$NOTES" \
-            || gh release upload "$TAG" dist/Grab-V1.6.apk --clobber
+          SHA="$(cut -d' ' -f1 dist/Grab-V1.7.apk.sha256)"
+          NOTES="Grab V1.7 - 8 segments + work-stealing: direct HTTP downloads use up to 8 parallel segments (small files fewer, no-Range servers single stream as before); when a segment finishes, its connection splits and takes over the slowest remaining part, so one slow connection no longer holds the file. Extractor streams keep the proven 4 segments with 4 MiB chunk cap and refusal refresh. V1.6 partial downloads resume and migrate safely. Speed limit and daily data limit still apply across all segments. Grab-key signed, updates over V1.6. SHA-256: $SHA. Not phone-tested yet."
+          gh release create "$TAG" dist/Grab-V1.7.apk --title "Grab $TAG" --notes "$NOTES" \
+            || gh release upload "$TAG" dist/Grab-V1.7.apk --clobber

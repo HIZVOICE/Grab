@@ -320,4 +320,98 @@ class GrabTest {
         assertEquals(LimitOptions.speedBps.size, LimitOptions.speedLabels.size)
         assertEquals(LimitOptions.dailyBytes.size, LimitOptions.dailyLabels.size)
     }
+
+    @Test fun segmentCountAdaptiveUpTo8() {
+        val mib = 1024L * 1024
+        // Direct HTTP: up to 8, small files fewer.
+        assertEquals(1, RangePlanner.segmentCount(500 * 1024, 8))
+        assertEquals(2, RangePlanner.segmentCount(2 * mib, 8))
+        assertEquals(4, RangePlanner.segmentCount(4 * mib, 8))
+        assertEquals(8, RangePlanner.segmentCount(64 * mib, 8))
+        assertEquals(8, RangePlanner.segmentCount(2L * 1024 * mib, 8))
+        // Extractor streams keep proven 4.
+        assertEquals(4, RangePlanner.segmentCount(64 * mib, 4))
+        // No-range / unknown length: single stream.
+        assertEquals(1, RangePlanner.segmentCount(64 * mib, 8, ranges = false))
+        assertEquals(1, RangePlanner.segmentCount(0, 8))
+    }
+
+    @Test fun workStealingSplitsSlowestRange() {
+        val mib = 1024L * 1024
+        val ranges = RangePlanner.initial(16 * mib, 4)
+        // Claim all 4; three finish, one crawls at 1 MiB done.
+        val claimed = (0 until 4).map { RangePlanner.claimOrSteal(ranges)!! }
+        claimed[0].pos = claimed[0].end
+        claimed[1].pos = claimed[1].end
+        claimed[2].pos = claimed[2].end
+        claimed[3].pos = claimed[3].start + mib // 3 MiB left
+        for (r in claimed) r.claimed = r === claimed[3]
+        val stolen = RangePlanner.claimOrSteal(ranges)!!
+        // Victim keeps [start, pos+1.5MiB), thief [split,end).
+        assertEquals(claimed[3].start + mib + 3 * mib / 2, stolen.start)
+        assertEquals(stolen.start, claimed[3].end)
+        assertEquals(16 * mib, stolen.end)
+        assertTrue(RangePlanner.validate(ranges, 16 * mib))
+        // No byte lost or double-counted by the split.
+        assertEquals(13 * mib, RangePlanner.downloaded(ranges))
+        // Remainder now 1.5 MiB each: too small to steal again.
+        assertEquals(null, RangePlanner.claimOrSteal(ranges))
+        // Finish both: complete, exact total.
+        claimed[3].pos = claimed[3].end; stolen.pos = stolen.end
+        assertTrue(RangePlanner.isComplete(ranges))
+        assertEquals(16 * mib, RangePlanner.downloaded(ranges))
+    }
+
+    @Test fun stealFromMigratedV16Partial() {
+        val mib = 1024L * 1024
+        // V1.6 partial: 4 equal segments of 8 MiB file, half done each.
+        val ranges = RangePlanner.migrate(8 * mib, 4,
+            longArrayOf(mib, mib, mib, mib))!!
+        assertEquals(4 * mib, RangePlanner.downloaded(ranges))
+        // 8 workers: 4 claim, next 4 steal (1 MiB remains each
+        // segment = below 2xMIN_STEAL, so no steal: owners finish).
+        val first = (0 until 4).map { RangePlanner.claimOrSteal(ranges)!! }
+        assertEquals(4, first.size)
+        assertEquals(null, RangePlanner.claimOrSteal(ranges))
+        // Bigger file: 64 MiB, V1.6 4 segments, idle workers steal.
+        val big = RangePlanner.migrate(64 * mib, 4,
+            longArrayOf(0, 0, 0, 0))!!
+        val workers = (0 until 8).map { RangePlanner.claimOrSteal(big)!! }
+        assertEquals(8, workers.size)
+        assertEquals(8, big.size)
+        assertTrue(RangePlanner.validate(big, 64 * mib))
+        assertEquals(0L, RangePlanner.downloaded(big))
+    }
+
+    @Test fun migrateRejectsUntrustworthyState() {
+        val mib = 1024L * 1024
+        // Segment done beyond its size, wrong count, bad total.
+        assertEquals(null, RangePlanner.migrate(8 * mib, 4,
+            longArrayOf(3 * mib, 0, 0, 0)))
+        assertEquals(null, RangePlanner.migrate(8 * mib, 4,
+            longArrayOf(0, 0)))
+        assertEquals(null, RangePlanner.migrate(0, 4,
+            longArrayOf(0, 0, 0, 0)))
+        assertEquals(null, RangePlanner.migrate(8 * mib, 0, LongArray(0)))
+        // Encode/decode round-trip + corruption refused.
+        val ranges = RangePlanner.initial(10 * mib, 8)
+        ranges[0].pos = ranges[0].end
+        val flat = RangePlanner.encode(ranges)
+        val back = RangePlanner.decode(flat, 10 * mib)!!
+        assertEquals(RangePlanner.downloaded(ranges),
+            RangePlanner.downloaded(back))
+        flat[4] += 1 // gap/overlap in coverage
+        assertEquals(null, RangePlanner.decode(flat, 10 * mib))
+        assertEquals(null, RangePlanner.decode(longArrayOf(0, 5), 10 * mib))
+    }
+
+    @Test fun speedLimiterSharedAcross8Segments() {
+        // 8 workers x 64 KiB at 100 KB/s: ONE schedule, waits
+        // 0,640,...,4480 ms — aggregate cap, not 8x.
+        val r = RateLimiter { 0L }
+        r.limitBps = 100L * 1024
+        val waits = (0 until 8).map { r.reserve(64L * 1024) }
+        assertEquals(listOf(0L, 640L, 1280L, 1920L, 2560L, 3200L, 3840L, 4480L),
+            waits)
+    }
 }
